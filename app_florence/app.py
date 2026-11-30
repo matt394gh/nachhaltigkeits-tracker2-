@@ -19,6 +19,8 @@ if "last_ocr_text" not in st.session_state:
     st.session_state.last_ocr_text = ""
 if "last_uploaded_name" not in st.session_state:
     st.session_state.last_uploaded_name = None
+if "show_evaluation" not in st.session_state:
+    st.session_state.show_evaluation = False
 
 # --- ECHTES MOBILE-APP CSS (HANDY-FRAME & BOTTOM NAV) ---
 st.markdown("""
@@ -152,6 +154,8 @@ MATERIAL_STICHWOERTER = (
     "LYOCELL", "BIO", "ORGANIC", "GOTS", "RECYCLED", "RECYCELT", "RPET"
 )
 
+STOFF_MUSTER = "|".join(MATERIAL_STICHWOERTER)
+
 
 def hat_wort(text_upper: str, woerter: list[str]) -> bool:
     for w in woerter:
@@ -163,6 +167,19 @@ def hat_wort(text_upper: str, woerter: list[str]) -> bool:
 def enthaelt_stoffbegriff(text: str) -> bool:
     u = (text or "").upper()
     return hat_wort(u, list(MATERIAL_STICHWOERTER))
+
+
+def normalisiere_prozente_und_text(raw_text: str) -> str:
+    """Korrigiert typische OCR-Fehler bei Prozentangaben (z. B. fehlendes '%' oder '100 8 Baumwolle' -> '100% Baumwolle')."""
+    t = (raw_text or "").upper()
+    t = re.sub(r"[^A-Z0-9%ÄÖÜŁŚŹŻĆŃ]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+
+    # Zahl direkt vor einem Stoffnamen ohne '%' -> '%' ergänzen (z. B. "100 BAUMWOLLE" -> "100% BAUMWOLLE")
+    t = re.sub(rf"\b(\d{{1,3}})\s*(?:%|8|9|O|Q)?\s*({STOFF_MUSTER})\b", r"\1% \2", t)
+    # Mehrfach-% bereinigen (z. B. "100%%" -> "100%")
+    t = re.sub(r"%{2,}", "%", t)
+    return re.sub(r"\s+", " ", t).strip()
 
 
 def bild_varianten(image: Image.Image) -> list[Image.Image]:
@@ -220,7 +237,7 @@ def text_aus_bild_lesen(image: Image.Image) -> str:
         txt = _ocr_single_image(variante)
         if not txt:
             continue
-        sauber = re.sub(r"\s+", " ", txt).strip()
+        sauber = normalisiere_prozente_und_text(txt)
         if enthaelt_stoffbegriff(sauber):
             return sauber
         alnum_count = sum(ch.isalnum() for ch in sauber)
@@ -231,9 +248,7 @@ def text_aus_bild_lesen(image: Image.Image) -> str:
 
 
 def analysiere_etikett_text(raw_text: str) -> dict:
-    t = (raw_text or "").upper()
-    t_getrennt = re.sub(r"[^A-Z0-9%ÄÖÜŁŚŹŻĆŃ]+", " ", t)
-    t_norm = re.sub(r"\s+", " ", t_getrennt).strip()
+    t_norm = normalisiere_prozente_und_text(raw_text)
 
     if not t_norm:
         return {
@@ -244,6 +259,7 @@ def analysiere_etikett_text(raw_text: str) -> dict:
             "begruendung": "Auf dem Foto konnte kein Text entziffert werden. Fotografiere das Etikett näher und bei gutem Licht oder trage den Text unten manuell ein."
         }
 
+    # Prozentangaben wie "100% BAUMWOLLE" oder "70% BAUMWOLLE 30% POLYESTER" extrahieren
     treffer = re.findall(r"(\d{1,3})\s*%\s*([A-ZÄÖÜŁŚŹŻĆŃ]+)", t_norm)
     anteile_str = ", ".join([f"{p}% {m.title()}" for p, m in treffer])
 
@@ -343,7 +359,7 @@ if tab == "scan":
         <div class="scan-icon-circle">🏷️</div>
         <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Waschetikett-Text auswerten</h3>
         <p style="margin:0; color:#5c7a6c; font-size:0.85rem;">
-            Lädt ein Etikett-Foto, liest den Text aus und bewertet den Inhalt (z. B. 100% Polyester, Mischgewebe oder 100% Baumwolle).
+            Foto hochladen, erkannten Text prüfen und erst auf Knopfdruck auswerten lassen.
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -360,23 +376,30 @@ if tab == "scan":
                 erkannt = text_aus_bild_lesen(image)
             st.session_state.last_ocr_text = erkannt
             st.session_state.last_uploaded_name = file_key
+            st.session_state.show_evaluation = False
 
     st.markdown("<p style='font-size:0.85rem; color:#1b3026; font-weight:700; margin-top:10px;'>Erkannter Etikett-Text (bei Bedarf anpassbar):</p>", unsafe_allow_html=True)
     text_eingabe = st.text_input(
         "Etikett-Text",
         value=st.session_state.last_ocr_text,
-        placeholder="z. B. 100% Baumwolle oder 100% Polyester",
+        placeholder="z. B. 100% Baumwolle oder 70% Baumwolle 30% Polyester",
         label_visibility="collapsed"
     )
-    st.session_state.last_ocr_text = text_eingabe
+    if text_eingabe != st.session_state.last_ocr_text:
+        st.session_state.last_ocr_text = text_eingabe
+        st.session_state.show_evaluation = False
 
-    if uploaded_file is not None or text_eingabe.strip():
-        ergebnis = analysiere_etikett_text(text_eingabe)
+    if st.button("🔍 Auswertung anzeigen", width="stretch"):
+        st.session_state.show_evaluation = True
 
-        if text_eingabe.strip() and enthaelt_stoffbegriff(text_eingabe):
-            eintrag = {**ergebnis, "text": text_eingabe.strip()}
+        if text_eingabe.strip():
+            ergebnis_fuer_verlauf = analysiere_etikett_text(text_eingabe)
+            eintrag = {**ergebnis_fuer_verlauf, "text": normalisiere_prozente_und_text(text_eingabe)}
             if not st.session_state.scan_history or st.session_state.scan_history[0].get("text") != eintrag["text"]:
                 st.session_state.scan_history.insert(0, eintrag)
+
+    if st.session_state.show_evaluation:
+        ergebnis = analysiere_etikett_text(text_eingabe)
 
         st.markdown(f"""
         <div class="result-card">
