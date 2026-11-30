@@ -154,7 +154,6 @@ MATERIAL_STICHWOERTER = (
 
 
 def hat_wort(text_upper: str, woerter: list[str]) -> bool:
-    """Sucht als eigenes Token (auch getrennt durch /, Komma, Schrägstrich), vermeidet 'BIO' in 'BIOLOGICAL'."""
     for w in woerter:
         if re.search(rf"(?<![A-ZÄÖÜŁŚŹŻĆŃ]){re.escape(w)}(?![A-ZÄÖÜŁŚŹŻĆŃ])", text_upper):
             return True
@@ -167,7 +166,6 @@ def enthaelt_stoffbegriff(text: str) -> bool:
 
 
 def bild_varianten(image: Image.Image) -> list[Image.Image]:
-    """Erzeugt mehrere skalierte, kontrastreiche und leicht gedrehte Varianten für schräge Etiketten."""
     base = ImageOps.exif_transpose(image.convert("RGB"))
     w, h = base.size
     if max(w, h) < 1600:
@@ -181,7 +179,6 @@ def bild_varianten(image: Image.Image) -> list[Image.Image]:
         high_contrast = ImageEnhance.Sharpness(ImageEnhance.Contrast(gray).enhance(2.4)).enhance(2.2)
         varianten.append(high_contrast)
 
-        # Schwellwert-Variante (gut bei hellem Etikett und dunkler Schrift)
         bw = high_contrast.point(lambda x: 255 if x > 155 else 0)
         varianten.append(bw)
 
@@ -189,7 +186,6 @@ def bild_varianten(image: Image.Image) -> list[Image.Image]:
 
 
 def _ocr_single_image(img: Image.Image) -> str:
-    # 1. Versuch: pytesseract
     try:
         import pytesseract
         for cfg in ("--psm 6", "--psm 4", "--psm 11"):
@@ -199,7 +195,6 @@ def _ocr_single_image(img: Image.Image) -> str:
     except Exception:
         pass
 
-    # 2. Versuch: EasyOCR
     try:
         import numpy as np
         import easyocr
@@ -219,7 +214,6 @@ def _ocr_single_image(img: Image.Image) -> str:
 
 
 def text_aus_bild_lesen(image: Image.Image) -> str:
-    """Testet Varianten, bis ein sinnvoller Material-/Etikettentext erkannt wird."""
     bester_text = ""
 
     for variante in bild_varianten(image):
@@ -229,7 +223,6 @@ def text_aus_bild_lesen(image: Image.Image) -> str:
         sauber = re.sub(r"\s+", " ", txt).strip()
         if enthaelt_stoffbegriff(sauber):
             return sauber
-        # Nur als Fallback merken, wenn Buchstaben/Zahlen statt reiner Satzzeichen drin sind
         alnum_count = sum(ch.isalnum() for ch in sauber)
         if alnum_count > sum(ch.isalnum() for ch in bester_text):
             bester_text = sauber
@@ -239,7 +232,6 @@ def text_aus_bild_lesen(image: Image.Image) -> str:
 
 def analysiere_etikett_text(raw_text: str) -> dict:
     t = (raw_text or "").upper()
-    # Schrägstriche und Sonderzeichen durch Leerzeichen ersetzen, damit Wörter sauber getrennt sind
     t_getrennt = re.sub(r"[^A-Z0-9%ÄÖÜŁŚŹŻĆŃ]+", " ", t)
     t_norm = re.sub(r"\s+", " ", t_getrennt).strip()
 
@@ -252,18 +244,14 @@ def analysiere_etikett_text(raw_text: str) -> dict:
             "begruendung": "Auf dem Foto konnte kein Text entziffert werden. Fotografiere das Etikett näher und bei gutem Licht oder trage den Text unten manuell ein."
         }
 
-    # Prozentangaben wie "100% BAUMWOLLE" oder "70% BAUMWOLLE 30% POLYESTER" extrahieren
     treffer = re.findall(r"(\d{1,3})\s*%\s*([A-ZÄÖÜŁŚŹŻĆŃ]+)", t_norm)
     anteile_str = ", ".join([f"{p}% {m.title()}" for p, m in treffer])
 
     poly_prozent = 0
-    baumwolle_prozent = 0
     for p_str, stoff in treffer:
         p = int(p_str)
         if hat_wort(stoff, ["POLYESTER", "PET", "ELASTHAN", "ELASTANE", "LYCRA", "NYLON", "POLYAMID", "ACRYL", "ACRYLIC"]):
             poly_prozent = max(poly_prozent, p)
-        if hat_wort(stoff, ["COTTON", "BAUMWOLLE", "COTON", "KATOEN", "BAWELNA", "BAVLNA", "PAMUT"]):
-            baumwolle_prozent = max(baumwolle_prozent, p)
 
     ist_bio = hat_wort(t_norm, ["BIO", "ORGANIC", "GOTS", "RECYCLED", "RECYCELT", "RPET"])
     ist_oeko_faser = hat_wort(t_norm, ["TENCEL", "LYOCELL", "HEMP", "HANF", "LINEN", "LEINEN"])
@@ -271,7 +259,6 @@ def analysiere_etikett_text(raw_text: str) -> dict:
     ist_baumwolle = hat_wort(t_norm, ["COTTON", "BAUMWOLLE", "COTON", "KATOEN", "BAWELNA", "BAVLNA", "PAMUT"])
     ist_wolle = hat_wort(t_norm, ["WOOL", "WOLLE", "MERINO", "KASCHMIR", "CASHMERE"])
 
-    # 1. Bio / Nachhaltig zertifiziert
     if ist_bio:
         return {
             "name": "Bio- / Nachhaltig zertifiziertes Textil",
@@ -281,7 +268,6 @@ def analysiere_etikett_text(raw_text: str) -> dict:
             "begruendung": f"Nachhaltige Kennzeichnung erkannt ({anteile_str or t_norm[:60]}). Geringere Umweltbelastung durch Bio-Anbau oder Recycling."
         }
 
-    # 2. Reines Polyester / Kunstfaser
     if ist_poly and (poly_prozent >= 90 or (not ist_baumwolle and not ist_wolle)):
         return {
             "name": "100% Polyester / Kunstfaser",
@@ -291,7 +277,6 @@ def analysiere_etikett_text(raw_text: str) -> dict:
             "begruendung": f"Reine Kunstfaser erkannt ({anteile_str or 'Polyester'}). Erdölbasiert, nicht biologisch abbaubar und setzt beim Waschen Mikroplastik frei."
         }
 
-    # 3. Mischgewebe (z. B. 70% Baumwolle, 30% Polyester)
     if ist_poly and (ist_baumwolle or ist_wolle):
         score = max(35, min(70, 80 - int(poly_prozent * 0.8))) if poly_prozent > 0 else 48
         return {
@@ -302,7 +287,6 @@ def analysiere_etikett_text(raw_text: str) -> dict:
             "begruendung": f"Mischgewebe erkannt ({anteile_str or t_norm[:60]}). Der Naturfaseranteil überwiegt zwar oft, der Kunstfaseranteil erschwert jedoch das sortenreine Recycling und verursacht Mikroplastik."
         }
 
-    # 4. Naturfaser / Baumwolle / Wolle / Leinen / Tencel
     if ist_baumwolle or ist_wolle or ist_oeko_faser:
         if ist_oeko_faser:
             return {
@@ -322,7 +306,6 @@ def analysiere_etikett_text(raw_text: str) -> dict:
             "begruendung": f"Naturfaser ({faser}) im Etikettentext erkannt ({anteile_anzeige}). Biologisch abbaubar und ohne Kunstfaser, aber ohne Bio-Siegel im Anbau weniger nachhaltig als Bio-Baumwolle oder Leinen."
         }
 
-    # Wenn nur Wirrwarr-Zeichen ohne erkennbare Stoffwörter erkannt wurden
     if not enthaelt_stoffbegriff(t_norm):
         return {
             "name": "Etikett-Text unklar erkannt",
@@ -369,7 +352,7 @@ if tab == "scan":
 
     if uploaded_file is not None:
         image = Image.open(uploaded_file)
-        st.image(image, use_container_width=True)
+        st.image(image, width="stretch")
 
         file_key = f"{uploaded_file.name}_{uploaded_file.size}"
         if st.session_state.last_uploaded_name != file_key:
@@ -433,7 +416,7 @@ elif tab == "history":
             </div>
             """, unsafe_allow_html=True)
 
-        if st.button("🗑️ Verlauf leeren"):
+        if st.button("🗑️ Verlauf leeren", width="stretch"):
             st.session_state.scan_history = []
             st.rerun()
 
@@ -454,17 +437,17 @@ st.markdown('<div class="bottom-nav-container">', unsafe_allow_html=True)
 nav1, nav2, nav3 = st.columns(3)
 
 with nav1:
-    if st.button("📸 Scannen", use_container_width=True):
+    if st.button("📸 Scannen", width="stretch"):
         st.session_state.active_tab = "scan"
         st.rerun()
 
 with nav2:
-    if st.button("🕒 Verlauf", use_container_width=True):
+    if st.button("🕒 Verlauf", width="stretch"):
         st.session_state.active_tab = "history"
         st.rerun()
 
 with nav3:
-    if st.button("ℹ️ Info", use_container_width=True):
+    if st.button("ℹ️ Info", width="stretch"):
         st.session_state.active_tab = "info"
         st.rerun()
 
