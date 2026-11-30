@@ -146,15 +146,26 @@ header {visibility: hidden;}
 """, unsafe_allow_html=True)
 
 
-MATERIAL_STICHWOERTER = (
-    "POLYESTER", "PET", "ELASTHAN", "ELASTANE", "LYCRA", "NYLON", "POLYAMID",
-    "ACRYL", "ACRYLIC", "VISCOSE", "VISKOSE", "COTTON", "BAUMWOLLE", "COTON",
-    "KATOEN", "BAWELNA", "BAVLNA", "PAMUT", "WOOL", "WOLLE", "MERINO",
-    "KASCHMIR", "CASHMERE", "LINEN", "LEINEN", "HEMP", "HANF", "TENCEL",
-    "LYOCELL", "BIO", "ORGANIC", "GOTS", "RECYCLED", "RECYCELT", "RPET"
-)
+# --- 4 TEXT-MINING-KATEGORIEN (KEYWORDS) ---
+TM_KATEGORIEN = {
+    "bio_nachhaltig": [
+        "BIO", "ORGANIC", "GOTS", "RECYCLED", "RECYCELT", "RPET",
+        "TENCEL", "LYOCELL", "HEMP", "HANF", "LINEN", "LEINEN"
+    ],
+    "synthetik": [
+        "POLYESTER", "PET", "ELASTHAN", "ELASTANE", "LYCRA",
+        "NYLON", "POLYAMID", "ACRYL", "ACRYLIC"
+    ],
+    "natur_konventionell": [
+        "COTTON", "BAUMWOLLE", "COTON", "KATOEN", "BAWELNA", "BAVLNA", "PAMUT",
+        "WOOL", "WOLLE", "MERINO", "KASCHMIR", "CASHMERE"
+    ],
+}
 
-STOFF_MUSTER = "|".join(MATERIAL_STICHWOERTER)
+ALLE_STICHWOERTER = tuple(
+    worte for gruppe in TM_KATEGORIEN.values() for worte in gruppe
+)
+STOFF_MUSTER = "|".join(ALLE_STICHWOERTER)
 
 
 def hat_wort(text_upper: str, woerter: list[str]) -> bool:
@@ -165,50 +176,44 @@ def hat_wort(text_upper: str, woerter: list[str]) -> bool:
 
 
 def enthaelt_stoffbegriff(text: str) -> bool:
-    u = (text or "").upper()
-    return hat_wort(u, list(MATERIAL_STICHWOERTER))
+    return hat_wort((text or "").upper(), list(ALLE_STICHWOERTER))
 
 
-def normalisiere_prozente_und_text(raw_text: str) -> str:
-    """Korrigiert typische OCR-Fehler bei Prozentangaben (z. B. fehlendes '%' oder '100 8 Baumwolle' -> '100% Baumwolle')."""
+def normalisiere_text(raw_text: str) -> str:
     t = (raw_text or "").upper()
     t = re.sub(r"[^A-Z0-9%ÄÖÜŁŚŹŻĆŃ]+", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
-
-    # Zahl direkt vor einem Stoffnamen ohne '%' -> '%' ergänzen (z. B. "100 BAUMWOLLE" -> "100% BAUMWOLLE")
     t = re.sub(rf"\b(\d{{1,3}})\s*(?:%|8|9|O|Q)?\s*({STOFF_MUSTER})\b", r"\1% \2", t)
-    # Mehrfach-% bereinigen (z. B. "100%%" -> "100%")
     t = re.sub(r"%{2,}", "%", t)
     return re.sub(r"\s+", " ", t).strip()
 
 
-def bild_varianten(image: Image.Image) -> list[Image.Image]:
-    base = ImageOps.exif_transpose(image.convert("RGB"))
-    w, h = base.size
-    if max(w, h) < 1600:
-        scale = 1600 / max(w, h)
-        base = base.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+def bild_vorbereiten(image: Image.Image) -> Image.Image:
+    """Einmalige, speicherschonende Vorverarbeitung für stabile OCR."""
+    img = ImageOps.exif_transpose(image.convert("RGB"))
+    w, h = img.size
+    max_seite = max(w, h)
+    if max_seite > 1400:
+        scale = 1400 / max_seite
+        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    elif max_seite < 900:
+        scale = 900 / max_seite
+        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
 
-    varianten = []
-    for angle in (0, 12, -12, 22, -22):
-        rotated = base if angle == 0 else base.rotate(angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=(255, 255, 255))
-        gray = ImageOps.grayscale(rotated)
-        high_contrast = ImageEnhance.Sharpness(ImageEnhance.Contrast(gray).enhance(2.4)).enhance(2.2)
-        varianten.append(high_contrast)
-
-        bw = high_contrast.point(lambda x: 255 if x > 155 else 0)
-        varianten.append(bw)
-
-    return varianten
+    gray = ImageOps.grayscale(img)
+    gray = ImageEnhance.Contrast(gray).enhance(2.0)
+    gray = ImageEnhance.Sharpness(gray).enhance(1.8)
+    return gray
 
 
-def _ocr_single_image(img: Image.Image) -> str:
+def text_aus_bild_lesen(image: Image.Image) -> str:
+    vorbereitet = bild_vorbereiten(image)
+
     try:
         import pytesseract
-        for cfg in ("--psm 6", "--psm 4", "--psm 11"):
-            txt = pytesseract.image_to_string(img, lang="deu+eng", config=cfg)
-            if txt and txt.strip():
-                return txt.strip()
+        txt = pytesseract.image_to_string(vorbereitet, lang="deu+eng", config="--psm 6")
+        if txt and txt.strip():
+            return normalisiere_text(txt)
     except Exception:
         pass
 
@@ -221,122 +226,88 @@ def _ocr_single_image(img: Image.Image) -> str:
             return easyocr.Reader(["de", "en"], gpu=False, verbose=False)
 
         reader = _get_reader()
-        teile = reader.readtext(np.array(img), detail=0)
+        teile = reader.readtext(np.array(vorbereitet), detail=0)
         if teile:
-            return " ".join(teile).strip()
+            return normalisiere_text(" ".join(teile))
     except Exception:
         pass
 
     return ""
 
 
-def text_aus_bild_lesen(image: Image.Image) -> str:
-    bester_text = ""
-
-    for variante in bild_varianten(image):
-        txt = _ocr_single_image(variante)
-        if not txt:
-            continue
-        sauber = normalisiere_prozente_und_text(txt)
-        if enthaelt_stoffbegriff(sauber):
-            return sauber
-        alnum_count = sum(ch.isalnum() for ch in sauber)
-        if alnum_count > sum(ch.isalnum() for ch in bester_text):
-            bester_text = sauber
-
-    return bester_text
-
-
-def analysiere_etikett_text(raw_text: str) -> dict:
-    t_norm = normalisiere_prozente_und_text(raw_text)
+def text_mining_auswerten(raw_text: str) -> dict:
+    """Ordnet den Etikettentext einer der 4 Text-Mining-Kategorien zu."""
+    t_norm = normalisiere_text(raw_text)
 
     if not t_norm:
         return {
-            "name": "Kein Text im Bild lesbar",
+            "name": "Kein Text erkannt",
             "score": 40,
-            "kategorie": "Text nicht erkannt",
+            "kategorie": "Keine Angabe",
             "farbe": "#607d8b",
-            "begruendung": "Auf dem Foto konnte kein Text entziffert werden. Fotografiere das Etikett näher und bei gutem Licht oder trage den Text unten manuell ein."
+            "begruendung": "Es liegt kein Text vor. Bitte ein Etikett hochladen oder den Text manuell eingeben."
         }
 
-    # Prozentangaben wie "100% BAUMWOLLE" oder "70% BAUMWOLLE 30% POLYESTER" extrahieren
     treffer = re.findall(r"(\d{1,3})\s*%\s*([A-ZÄÖÜŁŚŹŻĆŃ]+)", t_norm)
     anteile_str = ", ".join([f"{p}% {m.title()}" for p, m in treffer])
 
     poly_prozent = 0
     for p_str, stoff in treffer:
         p = int(p_str)
-        if hat_wort(stoff, ["POLYESTER", "PET", "ELASTHAN", "ELASTANE", "LYCRA", "NYLON", "POLYAMID", "ACRYL", "ACRYLIC"]):
+        if hat_wort(stoff, TM_KATEGORIEN["synthetik"]):
             poly_prozent = max(poly_prozent, p)
 
-    ist_bio = hat_wort(t_norm, ["BIO", "ORGANIC", "GOTS", "RECYCLED", "RECYCELT", "RPET"])
-    ist_oeko_faser = hat_wort(t_norm, ["TENCEL", "LYOCELL", "HEMP", "HANF", "LINEN", "LEINEN"])
-    ist_poly = hat_wort(t_norm, ["POLYESTER", "PET", "ELASTHAN", "ELASTANE", "LYCRA", "NYLON", "POLYAMID", "ACRYL", "ACRYLIC"])
-    ist_baumwolle = hat_wort(t_norm, ["COTTON", "BAUMWOLLE", "COTON", "KATOEN", "BAWELNA", "BAVLNA", "PAMUT"])
-    ist_wolle = hat_wort(t_norm, ["WOOL", "WOLLE", "MERINO", "KASCHMIR", "CASHMERE"])
+    ist_bio = hat_wort(t_norm, TM_KATEGORIEN["bio_nachhaltig"])
+    ist_synth = hat_wort(t_norm, TM_KATEGORIEN["synthetik"])
+    ist_natur = hat_wort(t_norm, TM_KATEGORIEN["natur_konventionell"])
 
+    # Kategorie 1: Bio & Nachhaltig
     if ist_bio:
         return {
-            "name": "Bio- / Nachhaltig zertifiziertes Textil",
+            "name": f"Bio & Nachhaltig ({anteile_str or t_norm[:40]})",
             "score": 88,
-            "kategorie": "Nachhaltig & Vorbildlich",
+            "kategorie": "1. Bio & Nachhaltig",
             "farbe": "#2e7d32",
-            "begruendung": f"Nachhaltige Kennzeichnung erkannt ({anteile_str or t_norm[:60]}). Geringere Umweltbelastung durch Bio-Anbau oder Recycling."
+            "begruendung": f"Text-Mining-Treffer für nachhaltige/zertifizierte Fasern ({anteile_str or t_norm[:60]})."
         }
 
-    if ist_poly and (poly_prozent >= 90 or (not ist_baumwolle and not ist_wolle)):
+    # Kategorie 2: Mischgewebe (Natur + Synthetik)
+    if ist_synth and ist_natur:
+        score = max(35, min(68, 78 - int(poly_prozent * 0.8))) if poly_prozent > 0 else 48
         return {
-            "name": "100% Polyester / Kunstfaser",
-            "score": 25,
-            "kategorie": "Synthetik (Kritisch)",
-            "farbe": "#c62828",
-            "begruendung": f"Reine Kunstfaser erkannt ({anteile_str or 'Polyester'}). Erdölbasiert, nicht biologisch abbaubar und setzt beim Waschen Mikroplastik frei."
-        }
-
-    if ist_poly and (ist_baumwolle or ist_wolle):
-        score = max(35, min(70, 80 - int(poly_prozent * 0.8))) if poly_prozent > 0 else 48
-        return {
-            "name": f"Mischgewebe ({anteile_str or 'Natur + Kunstfaser'})",
+            "name": f"Mischgewebe ({anteile_str or 'Natur + Synthetik'})",
             "score": score,
-            "kategorie": "Mischgewebe (Teilweise Kunstfaser)",
+            "kategorie": "2. Mischgewebe",
             "farbe": "#ef6c00",
-            "begruendung": f"Mischgewebe erkannt ({anteile_str or t_norm[:60]}). Der Naturfaseranteil überwiegt zwar oft, der Kunstfaseranteil erschwert jedoch das sortenreine Recycling und verursacht Mikroplastik."
+            "begruendung": f"Sowohl Natur- als auch Kunstfaser-Begriffe erkannt ({anteile_str or t_norm[:60]}). Erschwert sortenreines Recycling und kann Mikroplastik freisetzen."
         }
 
-    if ist_baumwolle or ist_wolle or ist_oeko_faser:
-        if ist_oeko_faser:
-            return {
-                "name": f"Natur-/Cellulosefaser ({anteile_str or t_norm[:40]})",
-                "score": 82,
-                "kategorie": "Ressourcenschonende Faser",
-                "farbe": "#2e7d32",
-                "begruendung": f"Umweltschonende Faser erkannt ({anteile_str or t_norm[:60]}). Biologisch abbaubar und meist ressourcenschonender als Polyester."
-            }
-        faser = "Baumwolle" if ist_baumwolle else "Wolle"
-        anteile_anzeige = anteile_str or ("100%" if "100" in t_norm else faser)
+    # Kategorie 3: Synthetik / Kunstfaser
+    if ist_synth:
         return {
-            "name": f"Konventionelle {faser} ({anteile_anzeige})",
+            "name": f"Synthetik / Kunstfaser ({anteile_str or t_norm[:40]})",
+            "score": 25,
+            "kategorie": "3. Synthetik / Kunstfaser",
+            "farbe": "#c62828",
+            "begruendung": f"Kunstfaser-Merkmale erkannt ({anteile_str or t_norm[:60]}). Erdölbasiert und nicht biologisch abbaubar."
+        }
+
+    # Kategorie 4: Konventionelle Naturfaser
+    if ist_natur:
+        return {
+            "name": f"Konventionelle Naturfaser ({anteile_str or t_norm[:40]})",
             "score": 58,
-            "kategorie": "Naturfaser (Mittelfeld)",
-            "farbe": "#2e7d32" if "100%" in anteile_anzeige else "#ef6c00",
-            "begruendung": f"Naturfaser ({faser}) im Etikettentext erkannt ({anteile_anzeige}). Biologisch abbaubar und ohne Kunstfaser, aber ohne Bio-Siegel im Anbau weniger nachhaltig als Bio-Baumwolle oder Leinen."
-        }
-
-    if not enthaelt_stoffbegriff(t_norm):
-        return {
-            "name": "Etikett-Text unklar erkannt",
-            "score": 45,
-            "kategorie": "Bitte Text prüfen",
-            "farbe": "#ef6c00",
-            "begruendung": f"Die OCR hat nur '{t_norm[:50]}' gelesen und keinen Stoffbegriff gefunden. Du kannst unten direkt z. B. '100% Baumwolle' eingeben oder ein geraderes Foto laden."
+            "kategorie": "4. Konventionelle Naturfaser",
+            "farbe": "#2e7d32",
+            "begruendung": f"Naturfaser ohne Bio-/Recycling-Siegel erkannt ({anteile_str or t_norm[:60]}). Biologisch abbaubar, aber ohne Bio-Standard im Anbau."
         }
 
     return {
-        "name": f"Etikett-Text: {t_norm[:35]}",
-        "score": 50,
-        "kategorie": "Text ausgewertet",
-        "farbe": "#2d4a3e",
-        "begruendung": f"Ausgelesener Text: '{t_norm[:100]}'."
+        "name": f"Text geprüft: {t_norm[:35]}",
+        "score": 45,
+        "kategorie": "Kein Materialtreffer",
+        "farbe": "#607d8b",
+        "begruendung": f"Erkannter Text: '{t_norm[:100]}'. Keine der vier Materialkategorien eindeutig getroffen."
     }
 
 
@@ -344,7 +315,7 @@ def analysiere_etikett_text(raw_text: str) -> dict:
 st.markdown("""
 <div class="app-header">
     <p class="app-title">🌿 EcoLens</p>
-    <span class="app-badge">TEXT-ANALYSE</span>
+    <span class="app-badge">TEXT MINING</span>
 </div>
 """, unsafe_allow_html=True)
 
@@ -359,7 +330,7 @@ if tab == "scan":
         <div class="scan-icon-circle">🏷️</div>
         <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Waschetikett-Text auswerten</h3>
         <p style="margin:0; color:#5c7a6c; font-size:0.85rem;">
-            Foto hochladen, erkannten Text prüfen und erst auf Knopfdruck auswerten lassen.
+            Foto hochladen, Text prüfen und per Knopfdruck in 4 Kategorien auswerten.
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -382,7 +353,7 @@ if tab == "scan":
     text_eingabe = st.text_input(
         "Etikett-Text",
         value=st.session_state.last_ocr_text,
-        placeholder="z. B. 100% Baumwolle oder 70% Baumwolle 30% Polyester",
+        placeholder="z. B. 100% Baumwolle, 70% Baumwolle 30% Polyester oder 100% Polyester",
         label_visibility="collapsed"
     )
     if text_eingabe != st.session_state.last_ocr_text:
@@ -392,14 +363,14 @@ if tab == "scan":
     if st.button("🔍 Auswertung anzeigen", width="stretch"):
         st.session_state.show_evaluation = True
 
-        if text_eingabe.strip():
-            ergebnis_fuer_verlauf = analysiere_etikett_text(text_eingabe)
-            eintrag = {**ergebnis_fuer_verlauf, "text": normalisiere_prozente_und_text(text_eingabe)}
+        if text_eingabe.strip() and enthaelt_stoffbegriff(text_eingabe):
+            ergebnis_verlauf = text_mining_auswerten(text_eingabe)
+            eintrag = {**ergebnis_verlauf, "text": normalisiere_text(text_eingabe)}
             if not st.session_state.scan_history or st.session_state.scan_history[0].get("text") != eintrag["text"]:
                 st.session_state.scan_history.insert(0, eintrag)
 
     if st.session_state.show_evaluation:
-        ergebnis = analysiere_etikett_text(text_eingabe)
+        ergebnis = text_mining_auswerten(text_eingabe)
 
         st.markdown(f"""
         <div class="result-card">
@@ -414,7 +385,7 @@ if tab == "scan":
         with col1:
             st.metric("Eco Score", f"{ergebnis['score']} / 100")
         with col2:
-            st.metric("Textquelle", "OCR / Text")
+            st.metric("Methode", "Text Mining")
 
         st.progress(max(0, min(100, ergebnis["score"])) / 100.0)
         st.info(f"💡 **Auswertung:** {ergebnis['begruendung']}")
@@ -448,7 +419,7 @@ elif tab == "info":
     st.markdown("""
     <div class="result-card">
         <p style="color:#23382d; font-size:0.92rem; line-height:1.5;">
-            <strong>EcoLens</strong> wertet den Inhalt von Waschetiketten aus und unterscheidet zwischen 100% Polyester, Mischgeweben, konventionellen Naturfasern und Bio-/Nachhaltigkeitskennzeichnungen.
+            <strong>EcoLens</strong> klassifiziert Waschetiketten über Text Mining in vier Kategorien: <em>Bio & Nachhaltig</em>, <em>Mischgewebe</em>, <em>Synthetik / Kunstfaser</em> und <em>Konventionelle Naturfaser</em>.
         </p>
     </div>
     """, unsafe_allow_html=True)
