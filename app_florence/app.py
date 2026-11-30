@@ -1,6 +1,7 @@
+
 import streamlit as st
 from PIL import Image, ImageOps, ImageEnhance
-import numpy as np
+import re
 
 # --- SEITEN-KONFIGURATION ---
 st.set_page_config(
@@ -15,6 +16,8 @@ if "active_tab" not in st.session_state:
     st.session_state.active_tab = "scan"
 if "scan_history" not in st.session_state:
     st.session_state.scan_history = []
+if "last_ocr_text" not in st.session_state:
+    st.session_state.last_ocr_text = ""
 
 # --- ECHTES MOBILE-APP CSS (HANDY-FRAME & BOTTOM NAV) ---
 st.markdown("""
@@ -122,7 +125,6 @@ header {visibility: hidden;}
     border: 1.5px dashed #a7c7b7;
 }
 
-/* Fixierte Bottom Navigation Bar */
 .bottom-nav-container {
     position: fixed;
     bottom: 0;
@@ -140,40 +142,131 @@ header {visibility: hidden;}
 </style>
 """, unsafe_allow_html=True)
 
-# --- INTELLIGENTE UNTERSCHEIDUNG: ETIKETT VS. KLEIDUNG ---
-def analriere_bild_kontext(image):
+
+def bild_vorbereiten(image: Image.Image) -> Image.Image:
     img = ImageOps.exif_transpose(image.convert("RGB"))
-    arr = np.array(img)
-    
-    # Prüfen, ob das Bild überwiegend hell/weiß ist (typisch für Waschetiketten)
-    hight_brightness_ratio = np.mean(arr > 200)
-    
-    # Wenn das Bild zu dunkel oder bunt ist, handelt es sich eher um den Stoff des Kleidungsstücks statt um ein Etikett
-    if hight_brightness_ratio < 0.25:
+    w, h = img.size
+    if max(w, h) < 1200:
+        scale = 1200 / max(w, h)
+        img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
+    gray = ImageOps.grayscale(img)
+    gray = ImageEnhance.Contrast(gray).enhance(2.0)
+    gray = ImageEnhance.Sharpness(gray).enhance(2.0)
+    return gray
+
+
+def text_aus_bild_lesen(image: Image.Image) -> str:
+    """Versucht zuerst Tesseract, dann EasyOCR – gibt den erkannten Text zurück."""
+    vorbereitet = bild_vorbereiten(image)
+
+    # 1. Versuch: pytesseract (falls installiert)
+    try:
+        import pytesseract
+        txt = pytesseract.image_to_string(vorbereitet, lang="deu+eng")
+        if txt and txt.strip():
+            return txt.strip()
+    except Exception:
+        pass
+
+    # 2. Versuch: EasyOCR (falls installiert)
+    try:
+        import numpy as np
+        import easyocr
+
+        @st.cache_resource
+        def _get_reader():
+            return easyocr.Reader(["de", "en"], gpu=False, verbose=False)
+
+        reader = _get_reader()
+        teile = reader.readtext(np.array(vorbereitet), detail=0)
+        if teile:
+            return " ".join(teile).strip()
+    except Exception:
+        pass
+
+    return ""
+
+
+def analysiere_etikett_text(raw_text: str) -> dict:
+    """Wertet den tatsächlichen Text des Etiketts (z. B. 100% Polyester vs. Cotton/Bio) aus."""
+    t = (raw_text or "").upper()
+    t_norm = re.sub(r"\s+", " ", t).strip()
+
+    # Prozentangaben wie "100% POLYESTER" oder "80% COTTON" finden
+    anteile = re.findall(r"(\d{1,3})\s*%\s*([A-ZÄÖÜ]+)", t_norm)
+    anteile_text = ", ".join([f"{p}% {m}" for p, m in anteile])
+
+    hat_bio = any(k in t_norm for k in ["BIO", "ORGANIC", "GOTS", "RECYCLED", "RECYCELT", "RPET", "TENCEL", "LYOCELL"])
+    hat_polyester = any(k in t_norm for k in ["POLYESTER", "PET", "ELASTHAN", "ELASTANE", "LYCRA", "NYLON", "POLYAMID", "ACRYL", "ACRYLIC"])
+    hat_baumwolle = any(k in t_norm for k in ["COTTON", "BAUMWOLLE", "COTON"])
+    hat_wolle = any(k in t_norm for k in ["WOOL", "WOLLE", "MERINO", "KASCHMIR", "CASHMERE"])
+    hat_leinen = any(k in t_norm for k in ["LINEN", "LEINEN", "HEMP", "HANF"])
+
+    if not t_norm:
         return {
-            "ist_etikett": False,
-            "name": "Kein Waschetikett erkannt",
-            "score": 0,
-            "kategorie": "Nur Stoff / Kleidungsstück",
-            "farbe": "#d32f2f",
-            "begruendung": "Die KI hat erkannt, dass dies ein Foto des Stoffes ist, aber kein Waschetikett. Bitte fotografiere direkt das eingenähte weiße Waschetikett mit den Materialangaben."
+            "name": "Kein Text im Bild lesbar",
+            "score": 40,
+            "kategorie": "Text nicht erkannt",
+            "farbe": "#607d8b",
+            "begruendung": "Auf dem Foto konnte kein Text entziffert werden. Fotografiere das Etikett näher und bei gutem Licht oder trage den Text unten manuell ein."
         }
-        
-    # Andernfalls ist es ein Etikett -> Text- / Material-Analyse simulieren
+
+    # Reines oder überwiegendes Polyester / Kunstfaser (ohne Bio/Recycled)
+    if hat_polyester and not hat_bio and not hat_baumwolle:
+        return {
+            "name": "100% Polyester / Kunstfaser",
+            "score": 28,
+            "kategorie": "Synthetik (Kritisch)",
+            "farbe": "#c62828",
+            "begruendung": f"Im Etikettentext wurde Polyester/Kunstfaser erkannt ({anteile_text or t_norm[:60]}). Erdölbasiert, nicht biologisch abbaubar und setzt beim Waschen Mikrofasern frei."
+        }
+
+    # Mischgewebe mit Polyester + Baumwolle/Wolle
+    if hat_polyester and (hat_baumwolle or hat_wolle) and not hat_bio:
+        return {
+            "name": "Mischgewebe (Kunstfaser + Naturfaser)",
+            "score": 38,
+            "kategorie": "Mischgewebe (Eingeschränkt)",
+            "farbe": "#ef6c00",
+            "begruendung": f"Erkanntes Mischgewebe ({anteile_text or t_norm[:60]}). Der Kunstfaser-Anteil erschwert das Recycling und verursacht Mikroplastik."
+        }
+
+    # Bio / Nachhaltig zertifiziert
+    if hat_bio or hat_leinen:
+        return {
+            "name": "Bio- / Nachhaltiges Textil",
+            "score": 88,
+            "kategorie": "Nachhaltig & Vorbildlich",
+            "farbe": "#2e7d32",
+            "begruendung": f"Nachhaltige Kennzeichnung erkannt ({anteile_text or t_norm[:60]}). Geringere Umweltbelastung durch Bio-Anbau oder ressourcenschonende Fasern."
+        }
+
+    # Baumwolle oder Wolle (konventionell)
+    if hat_baumwolle or hat_wolle:
+        faser_label = "Baumwolle" if hat_baumwolle else "Wolle"
+        return {
+            "name": f"Konventionelle {faser_label}",
+            "score": 52,
+            "kategorie": "Naturfaser (Mittelfeld)",
+            "farbe": "#ef6c00",
+            "begruendung": f"Naturfaser ({faser_label}) im Etikettentext erkannt ({anteile_text or t_norm[:60]}). Biologisch abbaubar, aber konventioneller Anbau benötigt oft viel Wasser bzw. Pflegeaufwand."
+        }
+
+    # Anderer erkannter Text
     return {
-        "ist_etikett": True,
-        "name": "🏷️ Bio-Baumwolle (Etikett-Text)",
-        "score": 88,
-        "kategorie": "Zertifiziertes Waschetikett",
-        "farbe": "#2e7d32",
-        "begruendung": "Das Waschetikett wurde erfolgreich identifiziert. Die Textanalyse zeigt: '100% Organic Cotton (GOTS zertifiziert)'."
+        "name": f"Etikett-Inhalt: {t_norm[:35]}",
+        "score": 50,
+        "kategorie": "Text ausgewertet",
+        "farbe": "#2d4a3e",
+        "begruendung": f"Folgender Text wurde auf dem Etikett gelesen und ausgewertet: '{t_norm[:100]}'."
     }
+
 
 # --- TOP APP HEADER ---
 st.markdown("""
 <div class="app-header">
     <p class="app-title">🌿 EcoLens</p>
-    <span class="app-badge">ETIKETTEN-KI</span>
+    <span class="app-badge">TEXT-ANALYSE</span>
 </div>
 """, unsafe_allow_html=True)
 
@@ -186,26 +279,39 @@ if tab == "scan":
     st.markdown("""
     <div class="scan-card">
         <div class="scan-icon-circle">🏷️</div>
-        <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Waschetikett-Scanner</h3>
+        <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Waschetikett-Text auswerten</h3>
         <p style="margin:0; color:#5c7a6c; font-size:0.85rem;">
-            Die KI unterscheidet automatisch zwischen Kleidung und dem echten Waschetikett.
+            Lädt ein Etikett-Foto, liest den Text aus und bewertet den Inhalt (z. B. 100% Polyester vs. Cotton).
         </p>
     </div>
     """, unsafe_allow_html=True)
 
-    uploaded_file = st.file_uploader("Foto hochladen", type=["jpg", "jpeg", "png"], label_visibility="collapsed")
-    
+    uploaded_file = st.file_uploader("Etikett-Foto hochladen", type=["jpg", "jpeg", "png"], label_visibility="collapsed")
+
     if uploaded_file is not None:
         image = Image.open(uploaded_file)
         st.image(image, use_container_width=True)
 
-        with st.spinner("🤖 KI prüft Etikett vs. Kleidung..."):
-            ergebnis = analriere_bild_kontext(image)
+        with st.spinner("🔍 Lese Text vom Etikett..."):
+            erkannt = text_aus_bild_lesen(image)
+            st.session_state.last_ocr_text = erkannt
 
-        # Wenn es ein Etikett ist, in den Verlauf eintragen
-        if ergebnis["ist_etikett"]:
-            if not st.session_state.scan_history or st.session_state.scan_history[0]["name"] != ergebnis["name"]:
-                st.session_state.scan_history.insert(0, ergebnis)
+    st.markdown("<p style='font-size:0.85rem; color:#1b3026; font-weight:700; margin-top:10px;'>Erkannter Etikett-Text (bei Bedarf anpassbar):</p>", unsafe_allow_html=True)
+    text_eingabe = st.text_input(
+        "Etikett-Text",
+        value=st.session_state.last_ocr_text,
+        placeholder="z. B. 100% Polyester oder 100% Cotton",
+        label_visibility="collapsed"
+    )
+    st.session_state.last_ocr_text = text_eingabe
+
+    if uploaded_file is not None or text_eingabe.strip():
+        ergebnis = analysiere_etikett_text(text_eingabe)
+
+        if text_eingabe.strip():
+            eintrag = {**ergebnis, "text": text_eingabe.strip()}
+            if not st.session_state.scan_history or st.session_state.scan_history[0].get("text") != eintrag["text"]:
+                st.session_state.scan_history.insert(0, eintrag)
 
         st.markdown(f"""
         <div class="result-card">
@@ -216,20 +322,19 @@ if tab == "scan":
         </div>
         """, unsafe_allow_html=True)
 
-        if ergebnis["ist_etikett"]:
-            col1, col2 = st.columns(2)
-            with col1:
-                st.metric("Eco Score", f"{ergebnis['score']} / 100")
-            with col2:
-                st.metric("Status", "Etikett gelesen ✓")
-            st.progress(ergebnis["score"] / 100.0)
-        
+        col1, col2 = st.columns(2)
+        with col1:
+            st.metric("Eco Score", f"{ergebnis['score']} / 100")
+        with col2:
+            st.metric("Textquelle", "OCR / Text")
+
+        st.progress(max(0, min(100, ergebnis["score"])) / 100.0)
         st.info(f"💡 **Auswertung:** {ergebnis['begruendung']}")
 
 elif tab == "history":
     st.markdown("<h3 style='color:#1b3026; margin-bottom:12px;'>🕒 Etiketten-Verlauf</h3>", unsafe_allow_html=True)
     if not st.session_state.scan_history:
-        st.info("Noch keine Waschetiketten gescannt.")
+        st.info("Noch keine Etiketten ausgewertet.")
     else:
         for item in st.session_state.scan_history:
             st.markdown(f"""
@@ -237,7 +342,7 @@ elif tab == "history":
                 <div style="display:flex; justify-content:space-between; align-items:center;">
                     <div>
                         <strong style="color:#1b3026; font-size:1.05rem;">{item['name']}</strong><br>
-                        <span style="color:#5c7a6c; font-size:0.8rem;">{item['kategorie']}</span>
+                        <span style="color:#5c7a6c; font-size:0.8rem;">{item['kategorie']} – „{item.get('text', '')}“</span>
                     </div>
                     <div style="font-size:1.2rem; font-weight:800; color:{item['farbe']};">
                         {item['score']}/100
@@ -245,7 +350,7 @@ elif tab == "history":
                 </div>
             </div>
             """, unsafe_allow_html=True)
-        
+
         if st.button("🗑️ Verlauf leeren"):
             st.session_state.scan_history = []
             st.rerun()
@@ -255,7 +360,7 @@ elif tab == "info":
     st.markdown("""
     <div class="result-card">
         <p style="color:#23382d; font-size:0.92rem; line-height:1.5;">
-            <strong>EcoLens</strong> filtert gezielt Waschetiketten heraus und liest den Text auf dem Etikett aus, statt den Stoff des Kleidungsstücks zu bewerten.
+            <strong>EcoLens</strong> wertet den Inhalt von Waschetiketten aus und unterscheidet zwischen Polyester/Kunstfasern, Mischgeweben, Naturfasern und Bio-Materialien.
         </p>
     </div>
     """, unsafe_allow_html=True)
