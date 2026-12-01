@@ -1,8 +1,7 @@
-
 from pathlib import Path
 import re
 import numpy as np
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 import streamlit as st
 
 # --- SEITEN-KONFIGURATION ---
@@ -221,6 +220,28 @@ ALLE_STICHWOERTER = tuple(
 )
 STOFF_MUSTER = "|".join(ALLE_STICHWOERTER)
 
+# Waschanweisungen & irrelevante Angaben ausblenden
+STOER_PHRASEN = [
+    r"\bMACHINE\s+WASH\b",
+    r"\bHAND\s+WASH\b",
+    r"\bWASH\s+IN\s+(COLD|WARM|HOT)\s*(WATER)?\b",
+    r"\bIN\s+COLD\s+WATER\b",
+    r"\bCOLD\s+WATER\b",
+    r"\bDELICATE\s+CYCLE\b",
+    r"\bGENTLE\s+CYCLE\b",
+    r"\bTUMBLE\s+DRY\s*(LOW|MEDIUM|HIGH)?\b",
+    r"\bDO\s+NOT\s+(BLEACH|IRON|DRY\s+CLEAN|TUMBLE\s+DRY)\b",
+    r"\bREMOVE\s+PROMPTLY\b",
+    r"\bLINE\s+DRY\b",
+    r"\bDRY\s+FLAT\b",
+    r"\bIRON\s+(LOW|MEDIUM|HIGH)?\b",
+    r"\bMADE\s+IN\s+[A-Z.\s]+\b",
+    r"\bHERGESTELLT\s+IN\s+[A-Z.\s]+\b",
+    r"\bWASCHEN\s+BEI\b",
+    r"\bNICHT\s+(BLEICHEN|BUEGELN|BÜGELN|TROCKNERGEEIGNET)\b",
+    r"\bSCHONWASCHGANG\b",
+]
+
 
 def score_zu_blaettern(score: int) -> tuple[int, str]:
     """Wandelt einen 0-100 Score in 1 bis 5 Blätter um."""
@@ -241,13 +262,32 @@ def enthaelt_stoffbegriff(text: str) -> bool:
     return hat_wort((text or "").upper(), list(ALLE_STICHWOERTER))
 
 
+def filtere_nur_material(raw_text: str) -> str:
+    """Entfernt Waschangaben & Herkunft und behält nur relevante Materialangaben."""
+    t = (raw_text or "").upper()
+    t = re.sub(r"[^A-Z0-9%ÄÖÜŁŚŹŻĆŃ]+", " ", t)
+    t = re.sub(r"\s+", " ", t).strip()
+
+    for muster in STOER_PHRASEN:
+        t = re.sub(muster, " ", t)
+
+    # Falls Prozent + Stoffbegriff vorkommt, gezielt Materialpaare extrahieren
+    paare = re.findall(rf"\b(\d{{1,3}})\s*%?\s*({STOFF_MUSTER})\b", t)
+    if paare:
+        return " ".join([f"{p}% {stoff}" for p, stoff in paare])
+
+    # Sonst nur einzelne Stoffbegriffe behalten
+    worte = [w for w in t.split() if hat_wort(w, list(ALLE_STICHWOERTER))]
+    return " ".join(worte)
+
+
 def normalisiere_text(raw_text: str) -> str:
     t = (raw_text or "").upper()
     t = re.sub(r"[^A-Z0-9%ÄÖÜŁŚŹŻĆŃ]+", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
     t = re.sub(rf"\b(\d{{1,3}})\s*(?:%|8|9|O|Q)?\s*({STOFF_MUSTER})\b", r"\1% \2", t)
     t = re.sub(r"%{2,}", "%", t)
-    return re.sub(r"\s+", " ", t).strip()
+    return filtere_nur_material(t)
 
 
 def bild_vorbereiten(image: Image.Image) -> Image.Image:
@@ -262,8 +302,10 @@ def bild_vorbereiten(image: Image.Image) -> Image.Image:
         img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.LANCZOS)
 
     gray = ImageOps.grayscale(img)
-    gray = ImageEnhance.Contrast(gray).enhance(2.0)
-    gray = ImageEnhance.Sharpness(gray).enhance(1.8)
+    # Sanft glätten, damit Gewebestruktur nicht als Text fehlinterpretiert wird
+    gray = gray.filter(ImageFilter.MedianFilter(size=3))
+    gray = ImageEnhance.Contrast(gray).enhance(1.6)
+    gray = ImageEnhance.Sharpness(gray).enhance(1.2)
     return gray
 
 
@@ -273,9 +315,14 @@ def text_aus_bild_lesen(image: Image.Image) -> str:
     try:
         import pytesseract
 
-        txt = pytesseract.image_to_string(vorbereitet, lang="deu+eng", config="--psm 6")
-        if txt and txt.strip():
-            return normalisiere_text(txt)
+        txt = pytesseract.image_to_string(
+            vorbereitet,
+            lang="deu+eng",
+            config="--psm 4 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÜ0123456789%",
+        )
+        bereinigt = normalisiere_text(txt)
+        if bereinigt:
+            return bereinigt
     except Exception:
         pass
 
@@ -301,11 +348,11 @@ def text_mining_auswerten(raw_text: str) -> dict:
 
     if not t_norm:
         return {
-            "name": "Kein Text erkannt",
+            "name": "Kein Material erkannt",
             "score": 40,
             "kategorie": "Keine Angabe",
             "farbe": "#607d8b",
-            "begruendung": "Es liegt kein Text vor. Bitte ein Etikett hochladen oder den Text über ‚Gelesenen Text anzeigen‘ eingeben.",
+            "begruendung": "Keine Materialangabe erkannt. Du kannst den Text über ‚Gelesenen Text anzeigen‘ manuell eingeben.",
         }
 
     treffer = re.findall(r"(\d{1,3})\s*%\s*([A-ZÄÖÜŁŚŹŻĆŃ]+)", t_norm)
@@ -327,17 +374,17 @@ def text_mining_auswerten(raw_text: str) -> dict:
             "score": 88,
             "kategorie": "1. Bio & Nachhaltig",
             "farbe": "#2e7d32",
-            "begruendung": f"Text-Mining-Treffer für nachhaltige/zertifizierte Fasern ({anteile_str or t_norm[:60]}).",
+            "begruendung": f"Nachhaltige/zertifizierte Fasern erkannt ({anteile_str or t_norm[:60]}).",
         }
 
     if ist_synth and ist_natur:
-        score = max(35, min(68, 78 - int(poly_prozent * 0.8))) if poly_prozent > 0 else 48
+        score = max(35, min(68, 78 - int(poly_prozent * 0.5))) if poly_prozent > 0 else 48
         return {
             "name": f"Mischgewebe ({anteile_str or 'Natur + Synthetik'})",
             "score": score,
             "kategorie": "2. Mischgewebe",
             "farbe": "#ef6c00",
-            "begruendung": f"Sowohl Natur- als auch Kunstfaser-Begriffe erkannt ({anteile_str or t_norm[:60]}). Erschwert sortenreines Recycling und kann Mikroplastik freisetzen.",
+            "begruendung": f"Mischgewebe aus Natur- und Kunstfaser erkannt ({anteile_str or t_norm[:60]}). Erschwert sortenreines Recycling.",
         }
 
     if ist_synth:
@@ -346,7 +393,7 @@ def text_mining_auswerten(raw_text: str) -> dict:
             "score": 25,
             "kategorie": "3. Synthetik / Kunstfaser",
             "farbe": "#c62828",
-            "begruendung": f"Kunstfaser-Merkmale erkannt ({anteile_str or t_norm[:60]}). Erdölbasiert und nicht biologisch abbaubar.",
+            "begruendung": f"Kunstfaser erkannt ({anteile_str or t_norm[:60]}). Erdölbasiert und nicht biologisch abbaubar.",
         }
 
     if ist_natur:
@@ -355,15 +402,15 @@ def text_mining_auswerten(raw_text: str) -> dict:
             "score": 58,
             "kategorie": "4. Konventionelle Naturfaser",
             "farbe": "#2e7d32",
-            "begruendung": f"Naturfaser ohne Bio-/Recycling-Siegel erkannt ({anteile_str or t_norm[:60]}). Biologisch abbaubar, aber ohne Bio-Standard im Anbau.",
+            "begruendung": f"Naturfaser ohne Bio-/Recycling-Siegel erkannt ({anteile_str or t_norm[:60]}).",
         }
 
     return {
-        "name": f"Text geprüft: {t_norm[:35]}",
+        "name": f"Material geprüft: {t_norm[:35]}",
         "score": 45,
         "kategorie": "Kein Materialtreffer",
         "farbe": "#607d8b",
-        "begruendung": f"Erkannter Text: '{t_norm[:100]}'. Keine der vier Materialkategorien eindeutig getroffen.",
+        "begruendung": f"Erkannte Angaben: '{t_norm[:100]}'. Keine der vier Materialkategorien eindeutig getroffen.",
     }
 
 
@@ -414,7 +461,7 @@ if tab == "scan":
         <div class="scan-icon-circle">🏷️</div>
         <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Waschetikett-Text auswerten</h3>
         <p style="margin:0; color:#5c7a6c; font-size:0.85rem;">
-            Score & Blätter (1–5) erscheinen sofort; den gelesenen Text blendest du auf Knopfdruck ein.
+            Score & Blätter (1–5) erscheinen sofort; Waschangaben werden ausgeblendet und der Text erst per Button gezeigt.
         </p>
     </div>
     """,
@@ -453,7 +500,7 @@ if tab == "scan":
         else:
             file_key = f"{uploaded_file.name}_{uploaded_file.size}"
             if st.session_state.last_uploaded_name != file_key:
-                with st.spinner("🔍 Lese Text vom Etikett..."):
+                with st.spinner("🔍 Lese Materialangaben vom Etikett..."):
                     erkannt = text_aus_bild_lesen(image)
                 st.session_state.last_ocr_text = erkannt
                 st.session_state.last_uploaded_name = file_key
@@ -461,7 +508,6 @@ if tab == "scan":
                 st.session_state.show_evaluation = False
 
     if not ist_kleidung:
-        # Score (0-100) + 1-5 Blätter immer anzeigen, sobald ein gültiges Bild vorliegt
         if has_image:
             sofort_ergebnis = text_mining_auswerten(st.session_state.last_ocr_text)
             rendern_score_karte(sofort_ergebnis)
@@ -474,13 +520,13 @@ if tab == "scan":
 
         if st.session_state.show_read_text:
             st.markdown(
-                "<p style='font-size:0.85rem; color:#1b3026; font-weight:700; margin-top:10px;'>Gelesener Etikett-Text (bei Bedarf anpassbar):</p>",
+                "<p style='font-size:0.85rem; color:#1b3026; font-weight:700; margin-top:10px;'>Gelesene Materialangaben (bei Bedarf anpassbar):</p>",
                 unsafe_allow_html=True,
             )
             text_eingabe = st.text_input(
                 "Etikett-Text",
                 value=st.session_state.last_ocr_text,
-                placeholder="z. B. 100% Baumwolle, 70% Baumwolle 30% Polyester oder 100% Polyester",
+                placeholder="z. B. 80% POLYESTER 20% COTTON",
                 label_visibility="collapsed",
             )
             if text_eingabe != st.session_state.last_ocr_text:
@@ -538,7 +584,7 @@ elif tab == "info":
         """
     <div class="result-card">
         <p style="color:#23382d; font-size:0.92rem; line-height:1.5;">
-            <strong>EcoLens (TM-Modell)</strong> prüft vorab per Teachable Machine, zeigt Score und Blätter-Bewertung (1–5) direkt an und blendet den gelesenen Text erst auf Knopfdruck ein.
+            <strong>EcoLens (TM-Modell)</strong> blendet Waschangaben aus, zeigt Score und Blätter-Bewertung (1–5) sofort und blendet den gelesenen Materialtext erst auf Knopfdruck ein.
         </p>
     </div>
     """,
@@ -567,3 +613,4 @@ with nav3:
         st.rerun()
 
 st.markdown("</div>", unsafe_allow_html=True)
+
