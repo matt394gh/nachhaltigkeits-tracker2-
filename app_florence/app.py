@@ -26,7 +26,7 @@ if "show_read_text" not in st.session_state:
 if "show_evaluation" not in st.session_state:
     st.session_state.show_evaluation = False
 
-# --- MOBILE-APP CSS (GLEICHER ECOLENS-STIL) ---
+# --- MOBILE-APP CSS ---
 st.markdown(
     """
 <style>
@@ -132,9 +132,10 @@ header {visibility: hidden;}
     font-weight: 700;
 }
 .stage-sub {
-    font-size: 0.76rem;
-    opacity: 0.88;
+    font-size: 0.75rem;
+    opacity: 0.9;
     margin-top: 2px;
+    word-break: break-word;
 }
 .stage-pill {
     font-size: 0.74rem;
@@ -253,67 +254,97 @@ header {visibility: hidden;}
 # STUFE 1: TEACHABLE-MACHINE-TÜRSTEHER (ETIKETT VS. KLEIDUNG)
 # =========================================================
 BASE_DIR = Path(__file__).resolve().parent
-TM_MODEL_PATH = BASE_DIR / "tm_model" / "keras_model.h5"
-TM_LABELS_PATH = BASE_DIR / "tm_model" / "labels.txt"
+TM_DIR = BASE_DIR / "tm_model"
+TM_MODEL_PATH = TM_DIR / "keras_model.h5"
+TM_LABELS_PATH = TM_DIR / "labels.txt"
+
+
+def _lade_keras_modell(pfad: Path):
+    letzter_fehler = None
+    try:
+        from keras.models import load_model
+
+        return load_model(str(pfad), compile=False), None
+    except Exception as exc:
+        letzter_fehler = f"keras: {type(exc).__name__}: {exc}"
+
+    try:
+        import tensorflow as tf
+
+        return tf.keras.models.load_model(str(pfad), compile=False), None
+    except Exception as exc:
+        letzter_fehler = f"{letzter_fehler} | tf: {type(exc).__name__}: {exc}"
+
+    return None, letzter_fehler
 
 
 @st.cache_resource
 def lade_tm_modell():
-    if not TM_MODEL_PATH.exists() or not TM_LABELS_PATH.exists():
-        return None, []
-    try:
-        from keras.models import load_model
+    if not TM_MODEL_PATH.exists():
+        return None, [], f"Fehlt: {TM_MODEL_PATH.relative_to(BASE_DIR.parent)}"
+    if not TM_LABELS_PATH.exists():
+        return None, [], f"Fehlt: {TM_LABELS_PATH.relative_to(BASE_DIR.parent)}"
 
-        model = load_model(str(TM_MODEL_PATH), compile=False)
+    model, err = _lade_keras_modell(TM_MODEL_PATH)
+    if model is None:
+        return None, [], err or "Modell konnte nicht geladen werden"
+
+    try:
         with open(TM_LABELS_PATH, "r", encoding="utf-8") as f:
             labels = [line.strip() for line in f if line.strip()]
-        return model, labels
-    except Exception:
-        return None, []
+        if not labels:
+            return None, [], "labels.txt ist leer"
+        return model, labels, None
+    except Exception as exc:
+        return None, [], f"labels.txt Fehler: {type(exc).__name__}: {exc}"
 
 
 def pruefe_tm_tuersteher(image: Image.Image) -> dict:
     """Prüft zuerst per Teachable Machine, ob ein Waschetikett vorliegt."""
-    model, labels = lade_tm_modell()
+    model, labels, err = lade_tm_modell()
     if model is None or not labels:
         return {
             "modell_aktiv": False,
             "freigegeben": True,
             "label": "Waschetikett (Fallback)",
             "prob": 0.0,
-            "alle_scores": {},
+            "fehler": err or "Unbekannter Fehler",
         }
 
-    img = ImageOps.exif_transpose(image.convert("RGB")).resize(
-        (224, 224), Image.Resampling.BILINEAR
-    )
-    arr = (np.asarray(img, dtype=np.float32) / 127.5) - 1.0
-    arr = np.expand_dims(arr, axis=0)
+    try:
+        img = ImageOps.exif_transpose(image.convert("RGB")).resize(
+            (224, 224), Image.Resampling.BILINEAR
+        )
+        arr = (np.asarray(img, dtype=np.float32) / 127.5) - 1.0
+        arr = np.expand_dims(arr, axis=0)
 
-    preds = model.predict(arr, verbose=0)[0]
-    alle_scores = {}
-    for i, raw in enumerate(labels):
-        name = raw.split(" ", 1)[1] if " " in raw else raw
-        alle_scores[name] = float(preds[i]) if i < len(preds) else 0.0
+        preds = model.predict(arr, verbose=0)[0]
+        idx = int(np.argmax(preds))
+        prob = float(preds[idx])
+        raw_label = labels[idx] if idx < len(labels) else str(idx)
+        sauberes_label = raw_label.split(" ", 1)[1] if " " in raw_label else raw_label
 
-    idx = int(np.argmax(preds))
-    prob = float(preds[idx])
-    raw_label = labels[idx] if idx < len(labels) else str(idx)
-    sauberes_label = raw_label.split(" ", 1)[1] if " " in raw_label else raw_label
+        label_low = sauberes_label.lower()
+        ist_kleidung = (
+            any(w in label_low for w in ("kleidung", "klamotte", "stoff", "clothes"))
+            and prob >= 0.60
+        )
 
-    # Türsteher-Entscheidung: Kleidung blockieren, Waschetikett durchlassen
-    label_low = sauberes_label.lower()
-    ist_kleidung = any(
-        wort in label_low for wort in ("kleidung", "klamotte", "stoff", "clothes")
-    ) and prob >= 0.60
-
-    return {
-        "modell_aktiv": True,
-        "freigegeben": not ist_kleidung,
-        "label": sauberes_label,
-        "prob": prob,
-        "alle_scores": alle_scores,
-    }
+        return {
+            "modell_aktiv": True,
+            "freigegeben": not ist_kleidung,
+            "label": sauberes_label,
+            "prob": prob,
+            "fehler": None,
+        }
+    except Exception as exc:
+        return {
+            "modell_aktiv": False,
+            "freigegeben": True,
+            "label": "Waschetikett (Fallback)",
+            "prob": 0.0,
+            "fehler": f"Vorhersage-Fehler: {type(exc).__name__}: {exc}",
+        }
 
 
 def rendern_tuersteher_visualisierung(hat_bild: bool, gate: dict | None = None):
@@ -348,13 +379,15 @@ def rendern_tuersteher_visualisierung(hat_bild: bool, gate: dict | None = None):
         return
 
     if gate["freigegeben"]:
-        s1_cls = "stage-pass"
-        s1_pill = f"{gate['prob']*100:.0f}% OK" if gate["modell_aktiv"] else "FALLBACK"
-        s1_sub = (
-            f"Erkannt: {gate['label']} – Zugang freigegeben"
-            if gate["modell_aktiv"]
-            else "TM-Modell nicht geladen – Fallback gibt frei"
-        )
+        if gate["modell_aktiv"]:
+            s1_cls = "stage-pass"
+            s1_pill = f"{gate['prob'] * 100:.0f}% OK"
+            s1_sub = f"Erkannt: {gate['label']} – Zugang freigegeben"
+        else:
+            s1_cls = "stage-wait"
+            s1_pill = "FALLBACK"
+            s1_sub = f"Fallback aktiv ({gate.get('fehler', 'Modell nicht aktiv')})"
+
         arrow_cls = "connector-open"
         arrow_txt = "↓ Freigegeben · Weiterleitung an Florenz"
         s2_cls = "stage-pass"
@@ -363,7 +396,7 @@ def rendern_tuersteher_visualisierung(hat_bild: bool, gate: dict | None = None):
         header_status = "Zugang gewährt"
     else:
         s1_cls = "stage-stop"
-        s1_pill = f"{gate['prob']*100:.0f}% STOPP"
+        s1_pill = f"{gate['prob'] * 100:.0f}% STOPP"
         s1_sub = f"Erkannt: {gate['label']} – Kein Waschetikett"
         arrow_cls = "connector-closed"
         arrow_txt = "✕ Gestoppt · Keine Übergabe an Florenz"
@@ -657,7 +690,6 @@ if tab == "scan":
         image = Image.open(uploaded_file)
         st.image(image, width="stretch")
 
-        # 1. IMMER ZUERST: TM-TÜRSTEHER
         with st.spinner("🛡️ Stufe 1: TM-Türsteher prüft das Bild..."):
             gate_ergebnis = pruefe_tm_tuersteher(image)
 
@@ -670,7 +702,6 @@ if tab == "scan":
                 "🛑 **Türsteher-Stopp:** Das Bild zeigt Kleidung/Stoff statt eines Waschetiketts. Bitte lade ein Foto vom Etikett hoch, damit Florenz freigeschaltet wird."
             )
         else:
-            # 2. ERST NACH FREIGABE: VORTRAINIERTE SEITE (FLORENZ)
             file_key = f"{uploaded_file.name}_{uploaded_file.size}"
             if st.session_state.last_uploaded_name != file_key:
                 with st.spinner("🌿 Stufe 2: Florenz liest Materialangaben vom Etikett..."):
