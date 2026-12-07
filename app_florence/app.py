@@ -261,19 +261,29 @@ TM_LABELS_PATH = TM_DIR / "labels.txt"
 
 def _lade_keras_modell(pfad: Path):
     letzter_fehler = None
-    try:
-        from keras.models import load_model
 
-        return load_model(str(pfad), compile=False), None
-    except Exception as exc:
-        letzter_fehler = f"keras: {type(exc).__name__}: {exc}"
+    for modul_pfad in ("keras.models", "tensorflow.keras.models"):
+        try:
+            if modul_pfad == "keras.models":
+                from keras.models import load_model
+                from keras.layers import DepthwiseConv2D as BaseDepthwiseConv2D
+            else:
+                from tensorflow.keras.models import load_model
+                from tensorflow.keras.layers import DepthwiseConv2D as BaseDepthwiseConv2D
 
-    try:
-        import tensorflow as tf
+            class _DepthwiseConv2D(BaseDepthwiseConv2D):
+                def __init__(self, **kwargs):
+                    kwargs.pop("groups", None)
+                    super().__init__(**kwargs)
 
-        return tf.keras.models.load_model(str(pfad), compile=False), None
-    except Exception as exc:
-        letzter_fehler = f"{letzter_fehler} | tf: {type(exc).__name__}: {exc}"
+            model = load_model(
+                str(pfad),
+                compile=False,
+                custom_objects={"DepthwiseConv2D": _DepthwiseConv2D},
+            )
+            return model, None
+        except Exception as exc:
+            letzter_fehler = f"{modul_pfad}: {type(exc).__name__}: {exc}"
 
     return None, letzter_fehler
 
