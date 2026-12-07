@@ -32,6 +32,8 @@ if "scan_history" not in st.session_state:
     st.session_state.scan_history = []
 if "last_ocr_text" not in st.session_state:
     st.session_state.last_ocr_text = ""
+if "florenz_ocr_diagnose" not in st.session_state:
+    st.session_state.florenz_ocr_diagnose = ""
 if "last_uploaded_name" not in st.session_state:
     st.session_state.last_uploaded_name = None
 if "show_read_text" not in st.session_state:
@@ -417,6 +419,7 @@ def _text_qualitaets_score(text: str) -> int:
 def florenz_text_lesen(image: Image.Image) -> str:
     varianten = _bild_varianten_erstellen(image)
     kandidaten: list[str] = []
+    fehler: list[str] = []
 
     try:
         import pytesseract
@@ -427,8 +430,8 @@ def florenz_text_lesen(image: Image.Image) -> str:
                 cleaned = bereinige_text(txt)
                 if cleaned:
                     kandidaten.append(cleaned)
-    except Exception:
-        pass
+    except Exception as exc:
+        fehler.append(f"pytesseract: {type(exc).__name__}: {exc}")
 
     if not kandidaten:
         try:
@@ -444,12 +447,17 @@ def florenz_text_lesen(image: Image.Image) -> str:
                 cleaned = bereinige_text(" ".join(teile))
                 if cleaned:
                     kandidaten.append(cleaned)
-        except Exception:
-            pass
+        except Exception as exc:
+            fehler.append(f"EasyOCR: {type(exc).__name__}: {exc}")
 
     if not kandidaten:
+        if fehler:
+            st.session_state.florenz_ocr_diagnose = " | ".join(fehler)
+        else:
+            st.session_state.florenz_ocr_diagnose = "Die Texterkennung hat im Bild keinen lesbaren Text gefunden."
         return ""
 
+    st.session_state.florenz_ocr_diagnose = ""
     return max(kandidaten, key=_text_qualitaets_score)
 
 
@@ -603,14 +611,30 @@ if tab == "scan":
                     erkannt = florenz_nur_nach_freigabe(gate, florenz_text_lesen, image)
                 st.session_state.last_ocr_text = erkannt
                 st.session_state.last_uploaded_name = file_key
-                st.session_state.show_read_text = False
+                st.session_state.show_read_text = not bool(erkannt)
                 st.session_state.show_evaluation = False
+
+            if st.session_state.last_ocr_text:
+                st.success("Florenz hat Etikett-Text erkannt.")
+            else:
+                st.warning(
+                    "Der Türsteher hat freigegeben, aber Florenz konnte noch keinen Text lesen. "
+                    "Du kannst die Materialangaben unten eingeben."
+                )
+                if st.session_state.florenz_ocr_diagnose:
+                    with st.expander("Details zur Texterkennung"):
+                        st.caption(st.session_state.florenz_ocr_diagnose)
 
             sofort_ergebnis = florenz_auswerten(st.session_state.last_ocr_text)
             rendern_ergebnis(sofort_ergebnis)
 
             st.markdown("<div style='margin-top: 12px;'></div>", unsafe_allow_html=True)
-            if st.button("📄 Gelesenen Text anzeigen", width="stretch"):
+            text_button_label = (
+                "📄 Textfeld ausblenden"
+                if st.session_state.show_read_text
+                else "📄 Gelesenen Text anzeigen"
+            )
+            if st.button(text_button_label, width="stretch"):
                 st.session_state.show_read_text = not st.session_state.show_read_text
 
             text_eingabe = st.session_state.last_ocr_text
