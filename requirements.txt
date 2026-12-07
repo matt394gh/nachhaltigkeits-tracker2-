@@ -1,5 +1,7 @@
 streamlit
 pillow
+numpy
+tensorflow
+keras
+pytesseract
 easyocr
-torch
-torchvision
