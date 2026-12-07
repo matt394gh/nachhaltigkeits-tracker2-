@@ -6,7 +6,7 @@ import streamlit as st
 
 # --- SEITEN-KONFIGURATION ---
 st.set_page_config(
-    page_title="EcoLens - Etiketten-Scanner (TM)",
+    page_title="EcoLens - TM Gate & Florenz",
     page_icon="🌿",
     layout="centered",
     initial_sidebar_state="collapsed",
@@ -26,7 +26,7 @@ if "show_read_text" not in st.session_state:
 if "show_evaluation" not in st.session_state:
     st.session_state.show_evaluation = False
 
-# --- MOBILE-APP CSS ---
+# --- MOBILE-APP CSS (GLEICHER ECOLENS-STIL) ---
 st.markdown(
     """
 <style>
@@ -77,22 +77,113 @@ header {visibility: hidden;}
 .scan-card {
     background: #ffffff;
     border-radius: 24px;
-    padding: 24px 18px;
+    padding: 20px 18px;
     text-align: center;
     box-shadow: 0 8px 24px rgba(45, 74, 62, 0.07);
     border: 1px solid #e1ede6;
     margin-bottom: 1rem;
 }
 .scan-icon-circle {
-    width: 64px;
-    height: 64px;
+    width: 58px;
+    height: 58px;
     background: #edf5f0;
     border-radius: 50%;
     display: flex;
     align-items: center;
     justify-content: center;
-    margin: 0 auto 12px auto;
-    font-size: 28px;
+    margin: 0 auto 10px auto;
+    font-size: 26px;
+}
+
+/* --- VISUELLE TÜRSTEHER-PIPELINE --- */
+.gate-card {
+    background: #ffffff;
+    border-radius: 22px;
+    padding: 16px;
+    border: 1px solid #dce8e1;
+    box-shadow: 0 8px 22px rgba(27, 48, 38, 0.06);
+    margin: 12px 0 14px 0;
+}
+.gate-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.78rem;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: #5c7a6c;
+    margin-bottom: 10px;
+}
+.stage-box {
+    border-radius: 14px;
+    padding: 11px 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+.stage-left {
+    display: flex;
+    flex-direction: column;
+}
+.stage-title {
+    font-size: 0.88rem;
+    font-weight: 700;
+}
+.stage-sub {
+    font-size: 0.76rem;
+    opacity: 0.88;
+    margin-top: 2px;
+}
+.stage-pill {
+    font-size: 0.74rem;
+    font-weight: 800;
+    padding: 4px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+}
+.stage-pass {
+    background: #e8f5e9;
+    border: 1px solid #c8e6c9;
+    color: #1b5e20;
+}
+.stage-pass .stage-pill {
+    background: #2e7d32;
+    color: #ffffff;
+}
+.stage-stop {
+    background: #ffebee;
+    border: 1px solid #ffcdd2;
+    color: #b71c1c;
+}
+.stage-stop .stage-pill {
+    background: #c62828;
+    color: #ffffff;
+}
+.stage-wait {
+    background: #f4f7f5;
+    border: 1px solid #e0e8e3;
+    color: #5c7a6c;
+}
+.stage-wait .stage-pill {
+    background: #dfe8e3;
+    color: #466154;
+}
+.connector-arrow {
+    text-align: center;
+    font-size: 0.82rem;
+    font-weight: 700;
+    padding: 5px 0;
+}
+.connector-open {
+    color: #2e7d32;
+}
+.connector-closed {
+    color: #c62828;
+}
+.connector-neutral {
+    color: #7b9689;
 }
 
 .result-card {
@@ -101,7 +192,7 @@ header {visibility: hidden;}
     padding: 20px;
     box-shadow: 0 8px 25px rgba(27, 48, 38, 0.08);
     border: 1px solid #dfece5;
-    margin-top: 12px;
+    margin-top: 10px;
 }
 .score-pill {
     display: inline-block;
@@ -158,7 +249,9 @@ header {visibility: hidden;}
 )
 
 
-# --- TEACHABLE MACHINE VORFILTER (WASCHETIKETT VS. KLEIDUNG) ---
+# =========================================================
+# STUFE 1: TEACHABLE-MACHINE-TÜRSTEHER (ETIKETT VS. KLEIDUNG)
+# =========================================================
 BASE_DIR = Path(__file__).resolve().parent
 TM_MODEL_PATH = BASE_DIR / "tm_model" / "keras_model.h5"
 TM_LABELS_PATH = BASE_DIR / "tm_model" / "labels.txt"
@@ -179,11 +272,17 @@ def lade_tm_modell():
         return None, []
 
 
-def pruefe_etikett_oder_kleidung(image: Image.Image) -> tuple[str, float, bool]:
-    """Gibt (Label, Wahrscheinlichkeit, Modell_aktiv) zurück."""
+def pruefe_tm_tuersteher(image: Image.Image) -> dict:
+    """Prüft zuerst per Teachable Machine, ob ein Waschetikett vorliegt."""
     model, labels = lade_tm_modell()
     if model is None or not labels:
-        return "Waschetikett", 0.0, False
+        return {
+            "modell_aktiv": False,
+            "freigegeben": True,
+            "label": "Waschetikett (Fallback)",
+            "prob": 0.0,
+            "alle_scores": {},
+        }
 
     img = ImageOps.exif_transpose(image.convert("RGB")).resize(
         (224, 224), Image.Resampling.BILINEAR
@@ -192,14 +291,118 @@ def pruefe_etikett_oder_kleidung(image: Image.Image) -> tuple[str, float, bool]:
     arr = np.expand_dims(arr, axis=0)
 
     preds = model.predict(arr, verbose=0)[0]
+    alle_scores = {}
+    for i, raw in enumerate(labels):
+        name = raw.split(" ", 1)[1] if " " in raw else raw
+        alle_scores[name] = float(preds[i]) if i < len(preds) else 0.0
+
     idx = int(np.argmax(preds))
     prob = float(preds[idx])
     raw_label = labels[idx] if idx < len(labels) else str(idx)
     sauberes_label = raw_label.split(" ", 1)[1] if " " in raw_label else raw_label
-    return sauberes_label, prob, True
+
+    # Türsteher-Entscheidung: Kleidung blockieren, Waschetikett durchlassen
+    label_low = sauberes_label.lower()
+    ist_kleidung = any(
+        wort in label_low for wort in ("kleidung", "klamotte", "stoff", "clothes")
+    ) and prob >= 0.60
+
+    return {
+        "modell_aktiv": True,
+        "freigegeben": not ist_kleidung,
+        "label": sauberes_label,
+        "prob": prob,
+        "alle_scores": alle_scores,
+    }
 
 
-# --- 4 TEXT-MINING-KATEGORIEN (KEYWORDS) ---
+def rendern_tuersteher_visualisierung(hat_bild: bool, gate: dict | None = None):
+    """Macht visuell deutlich: 1. TM-Türsteher -> 2. Vortrainierte Analyse-Seite."""
+    if not hat_bild or gate is None:
+        st.markdown(
+            """
+            <div class="gate-card">
+                <div class="gate-header">
+                    <span>Ablauf-Prüfung</span>
+                    <span>Wartet auf Foto</span>
+                </div>
+                <div class="stage-box stage-wait">
+                    <div class="stage-left">
+                        <span class="stage-title">🛡️ 1. TM-Türsteher</span>
+                        <span class="stage-sub">Prüft zuerst: Waschetikett oder Kleidung?</span>
+                    </div>
+                    <span class="stage-pill">BEREIT</span>
+                </div>
+                <div class="connector-arrow connector-neutral">↓ Übergabe erst nach Freigabe</div>
+                <div class="stage-box stage-wait">
+                    <div class="stage-left">
+                        <span class="stage-title">🌿 2. Vortrainierte Analyse (Florenz)</span>
+                        <span class="stage-sub">Material-OCR, Eco-Score & Blätter (1–5)</span>
+                    </div>
+                    <span class="stage-pill">GESPERRT</span>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        return
+
+    if gate["freigegeben"]:
+        s1_cls = "stage-pass"
+        s1_pill = f"{gate['prob']*100:.0f}% OK" if gate["modell_aktiv"] else "FALLBACK"
+        s1_sub = (
+            f"Erkannt: {gate['label']} – Zugang freigegeben"
+            if gate["modell_aktiv"]
+            else "TM-Modell nicht geladen – Fallback gibt frei"
+        )
+        arrow_cls = "connector-open"
+        arrow_txt = "↓ Freigegeben · Weiterleitung an Florenz"
+        s2_cls = "stage-pass"
+        s2_pill = "AKTIV"
+        s2_sub = "Vortrainierte Etiketten-Auswertung läuft"
+        header_status = "Zugang gewährt"
+    else:
+        s1_cls = "stage-stop"
+        s1_pill = f"{gate['prob']*100:.0f}% STOPP"
+        s1_sub = f"Erkannt: {gate['label']} – Kein Waschetikett"
+        arrow_cls = "connector-closed"
+        arrow_txt = "✕ Gestoppt · Keine Übergabe an Florenz"
+        s2_cls = "stage-stop"
+        s2_pill = "BLOCKIERT"
+        s2_sub = "Bitte zuerst ein Waschetikett fotografieren"
+        header_status = "Türsteher hat gestoppt"
+
+    st.markdown(
+        f"""
+        <div class="gate-card">
+            <div class="gate-header">
+                <span>Ablauf-Prüfung</span>
+                <span>{header_status}</span>
+            </div>
+            <div class="stage-box {s1_cls}">
+                <div class="stage-left">
+                    <span class="stage-title">🛡️ 1. TM-Türsteher</span>
+                    <span class="stage-sub">{s1_sub}</span>
+                </div>
+                <span class="stage-pill">{s1_pill}</span>
+            </div>
+            <div class="connector-arrow {arrow_cls}">{arrow_txt}</div>
+            <div class="stage-box {s2_cls}">
+                <div class="stage-left">
+                    <span class="stage-title">🌿 2. Vortrainierte Analyse (Florenz)</span>
+                    <span class="stage-sub">{s2_sub}</span>
+                </div>
+                <span class="stage-pill">{s2_pill}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+# =========================================================
+# STUFE 2: VORTRAINIERTE ANALYSE-SEITE (FLORENZ)
+# =========================================================
 TM_KATEGORIEN = {
     "bio_nachhaltig": [
         "BIO", "ORGANIC", "GOTS", "RECYCLED", "RECYCELT", "RPET",
@@ -220,7 +423,6 @@ ALLE_STICHWOERTER = tuple(
 )
 STOFF_MUSTER = "|".join(ALLE_STICHWOERTER)
 
-# Waschangaben & Pflegehinweise ausblenden
 PFLEGE_MUSTER = [
     r"\bMACHINE\s+WASH\b",
     r"\bHAND\s+WASH\b",
@@ -244,7 +446,6 @@ PFLEGE_MUSTER = [
 
 
 def score_zu_blaettern(score: int) -> tuple[int, str]:
-    """Wandelt einen 0-100 Score in 1 bis 5 Blätter um."""
     clamped = max(0, min(100, int(score)))
     blaetter = max(1, min(5, round(clamped / 20.0)))
     anzeige = "🍃" * blaetter + "🍂" * (5 - blaetter)
@@ -263,7 +464,6 @@ def enthaelt_stoffbegriff(text: str) -> bool:
 
 
 def bereinige_pflegehinweise(raw_text: str) -> str:
-    """Entfernt Waschangaben & Pflegehinweise, behält aber Materialangaben."""
     t = (raw_text or "").upper()
     t = re.sub(r"[^A-Z0-9%ÄÖÜŁŚŹŻĆŃ]+", " ", t)
     t = re.sub(r"\s+", " ", t).strip()
@@ -293,7 +493,7 @@ def bild_vorbereiten(image: Image.Image) -> Image.Image:
     return gray
 
 
-def text_aus_bild_lesen(image: Image.Image) -> str:
+def florenz_text_lesen(image: Image.Image) -> str:
     vorbereitet = bild_vorbereiten(image)
 
     try:
@@ -322,7 +522,7 @@ def text_aus_bild_lesen(image: Image.Image) -> str:
     return ""
 
 
-def text_mining_auswerten(raw_text: str) -> dict:
+def florenz_auswerten(raw_text: str) -> dict:
     t_norm = bereinige_pflegehinweise(raw_text)
 
     if not t_norm:
@@ -331,7 +531,7 @@ def text_mining_auswerten(raw_text: str) -> dict:
             "score": 40,
             "kategorie": "Keine Angabe",
             "farbe": "#607d8b",
-            "begruendung": "Es liegt kein Text vor. Bitte ein Etikett hochladen oder den Text über ‚Gelesenen Text anzeigen‘ eingeben.",
+            "begruendung": "Kein Materialtext erkannt. Du kannst den Text über ‚Gelesenen Text anzeigen‘ eingeben.",
         }
 
     treffer = re.findall(r"(\d{1,3})\s*%\s*([A-ZÄÖÜŁŚŹŻĆŃ]+)", t_norm)
@@ -393,13 +593,13 @@ def text_mining_auswerten(raw_text: str) -> dict:
     }
 
 
-def rendern_score_karte(ergebnis: dict):
+def rendern_florenz_ergebnis(ergebnis: dict):
     blaetter_zahl, blaetter_symbole = score_zu_blaettern(ergebnis["score"])
     st.markdown(
         f"""
         <div class="result-card">
             <span class="score-pill" style="background-color: {ergebnis['farbe']}18; color: {ergebnis['farbe']};">
-                ● {ergebnis['kategorie']}
+                ● Florenz · {ergebnis['kategorie']}
             </span>
             <h2 style="margin: 2px 0 4px 0; color: #1b3026; font-size: 1.2rem;">{ergebnis['name']}</h2>
             <div class="leaf-rating">{blaetter_symbole} <strong>{blaetter_zahl} / 5 Blätter</strong></div>
@@ -422,7 +622,7 @@ st.markdown(
     """
 <div class="app-header">
     <p class="app-title">🌿 EcoLens</p>
-    <span class="app-badge">TM-MODELL</span>
+    <span class="app-badge">TM-GATE → FLORENZ</span>
 </div>
 """,
     unsafe_allow_html=True,
@@ -437,10 +637,10 @@ if tab == "scan":
     st.markdown(
         """
     <div class="scan-card">
-        <div class="scan-icon-circle">🏷️</div>
-        <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Waschetikett-Text auswerten</h3>
+        <div class="scan-icon-circle">🛡️</div>
+        <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Etikett-Check mit TM-Türsteher</h3>
         <p style="margin:0; color:#5c7a6c; font-size:0.85rem;">
-            Score & Blätter (1–5) erscheinen sofort; Pflegehinweise werden ausgeblendet und der Text erst per Button gezeigt.
+            Zuerst prüft das Teachable-Machine-Modell dein Bild. Nur wenn ein Waschetikett erkannt wird, öffnet sich die Florenz-Analyse.
         </p>
     </div>
     """,
@@ -448,85 +648,79 @@ if tab == "scan":
     )
 
     uploaded_file = st.file_uploader(
-        "Etikett-Foto hochladen",
+        "Foto hochladen",
         type=["jpg", "jpeg", "png"],
         label_visibility="collapsed",
     )
 
-    ist_kleidung = False
-    has_image = False
-
     if uploaded_file is not None:
-        has_image = True
         image = Image.open(uploaded_file)
         st.image(image, width="stretch")
 
-        tm_label, tm_prob, tm_aktiv = pruefe_etikett_oder_kleidung(image)
-        if tm_aktiv:
-            st.caption(f"TM-Vorprüfung: {tm_label} ({tm_prob * 100:.0f}%)")
-        else:
-            st.caption(
-                "Hinweis: `keras_model.h5` oder `labels.txt` unter `app_teachable/tm_model/` noch nicht gefunden – Fallback aktiv."
-            )
+        # 1. IMMER ZUERST: TM-TÜRSTEHER
+        with st.spinner("🛡️ Stufe 1: TM-Türsteher prüft das Bild..."):
+            gate_ergebnis = pruefe_tm_tuersteher(image)
 
-        if tm_aktiv and "kleidung" in tm_label.lower() and tm_prob >= 0.65:
-            ist_kleidung = True
+        rendern_tuersteher_visualisierung(hat_bild=True, gate=gate_ergebnis)
+
+        if not gate_ergebnis["freigegeben"]:
             st.session_state.show_read_text = False
             st.session_state.show_evaluation = False
-            st.warning(
-                "Das sieht nach einem Kleidungsstück/Stoff aus – bitte fotografiere das Waschetikett, bevor wir den Score anzeigen oder im Verlauf speichern."
+            st.error(
+                "🛑 **Türsteher-Stopp:** Das Bild zeigt Kleidung/Stoff statt eines Waschetiketts. Bitte lade ein Foto vom Etikett hoch, damit Florenz freigeschaltet wird."
             )
         else:
+            # 2. ERST NACH FREIGABE: VORTRAINIERTE SEITE (FLORENZ)
             file_key = f"{uploaded_file.name}_{uploaded_file.size}"
             if st.session_state.last_uploaded_name != file_key:
-                with st.spinner("🔍 Lese Text vom Etikett..."):
-                    erkannt = text_aus_bild_lesen(image)
+                with st.spinner("🌿 Stufe 2: Florenz liest Materialangaben vom Etikett..."):
+                    erkannt = florenz_text_lesen(image)
                 st.session_state.last_ocr_text = erkannt
                 st.session_state.last_uploaded_name = file_key
                 st.session_state.show_read_text = False
                 st.session_state.show_evaluation = False
 
-    if not ist_kleidung:
-        if has_image:
-            sofort_ergebnis = text_mining_auswerten(st.session_state.last_ocr_text)
-            rendern_score_karte(sofort_ergebnis)
+            sofort_ergebnis = florenz_auswerten(st.session_state.last_ocr_text)
+            rendern_florenz_ergebnis(sofort_ergebnis)
 
-        st.markdown("<div style='margin-top: 12px;'></div>", unsafe_allow_html=True)
-        if st.button("📄 Gelesenen Text anzeigen", width="stretch"):
-            st.session_state.show_read_text = not st.session_state.show_read_text
+            st.markdown("<div style='margin-top: 12px;'></div>", unsafe_allow_html=True)
+            if st.button("📄 Gelesenen Text anzeigen", width="stretch"):
+                st.session_state.show_read_text = not st.session_state.show_read_text
 
-        text_eingabe = st.session_state.last_ocr_text
+            text_eingabe = st.session_state.last_ocr_text
 
-        if st.session_state.show_read_text:
-            st.markdown(
-                "<p style='font-size:0.85rem; color:#1b3026; font-weight:700; margin-top:10px;'>Gelesener Etikett-Text (bei Bedarf anpassbar):</p>",
-                unsafe_allow_html=True,
-            )
-            text_eingabe = st.text_input(
-                "Etikett-Text",
-                value=st.session_state.last_ocr_text,
-                placeholder="z. B. 80% POLYESTER 20% COTTON",
-                label_visibility="collapsed",
-            )
-            if text_eingabe != st.session_state.last_ocr_text:
-                st.session_state.last_ocr_text = text_eingabe
-                st.session_state.show_evaluation = False
+            if st.session_state.show_read_text:
+                st.markdown(
+                    "<p style='font-size:0.85rem; color:#1b3026; font-weight:700; margin-top:10px;'>Gelesener Etikett-Text (bei Bedarf anpassbar):</p>",
+                    unsafe_allow_html=True,
+                )
+                text_eingabe = st.text_input(
+                    "Etikett-Text",
+                    value=st.session_state.last_ocr_text,
+                    placeholder="z. B. 80% POLYESTER 20% COTTON",
+                    label_visibility="collapsed",
+                )
+                if text_eingabe != st.session_state.last_ocr_text:
+                    st.session_state.last_ocr_text = text_eingabe
+                    st.session_state.show_evaluation = False
 
-            if st.button("🔍 Auswertung anzeigen", width="stretch"):
-                st.session_state.show_evaluation = True
+                if st.button("🔍 Auswertung anzeigen", width="stretch"):
+                    st.session_state.show_evaluation = True
 
-                if text_eingabe.strip() and enthaelt_stoffbegriff(text_eingabe):
-                    ergebnis_verlauf = text_mining_auswerten(text_eingabe)
-                    eintrag = {**ergebnis_verlauf, "text": bereinige_pflegehinweise(text_eingabe)}
-                    if (
-                        not st.session_state.scan_history
-                        or st.session_state.scan_history[0].get("text") != eintrag["text"]
-                    ):
-                        st.session_state.scan_history.insert(0, eintrag)
+                    if text_eingabe.strip() and enthaelt_stoffbegriff(text_eingabe):
+                        ergebnis_verlauf = florenz_auswerten(text_eingabe)
+                        eintrag = {**ergebnis_verlauf, "text": bereinige_pflegehinweise(text_eingabe)}
+                        if (
+                            not st.session_state.scan_history
+                            or st.session_state.scan_history[0].get("text") != eintrag["text"]
+                        ):
+                            st.session_state.scan_history.insert(0, eintrag)
 
-            if st.session_state.show_evaluation:
-                ergebnis = text_mining_auswerten(text_eingabe)
-                st.info(f"💡 **Auswertung:** {ergebnis['begruendung']}")
+                if st.session_state.show_evaluation:
+                    ergebnis = florenz_auswerten(text_eingabe)
+                    st.info(f"💡 **Florenz-Auswertung:** {ergebnis['begruendung']}")
+    else:
+        rendern_tuersteher_visualisierung(hat_bild=False, gate=None)
 
 elif tab == "history":
     st.markdown("<h3 style='color:#1b3026; margin-bottom:12px;'>🕒 Etiketten-Verlauf</h3>", unsafe_allow_html=True)
@@ -563,7 +757,7 @@ elif tab == "info":
         """
     <div class="result-card">
         <p style="color:#23382d; font-size:0.92rem; line-height:1.5;">
-            <strong>EcoLens (TM-Modell)</strong> blendet Pflegehinweise aus, zeigt Score und Blätter-Bewertung (1–5) sofort und blendet den gelesenen Text erst auf Knopfdruck ein.
+            <strong>EcoLens (TM-Gate → Florenz)</strong> arbeitet in zwei Schritten: Zuerst prüft Teachable Machine als Türsteher, ob ein Waschetikett fotografiert wurde. Erst nach Freigabe übernimmt Florenz mit Material-OCR, Score (0–100) und Blätter-Bewertung (1–5).
         </p>
     </div>
     """,
@@ -571,7 +765,7 @@ elif tab == "info":
     )
 
 # ==========================================
-# FIXIERTE BOTTOM NAVIGATION BAR (STABIL)
+# FIXIERTE BOTTOM NAVIGATION BAR
 # ==========================================
 st.markdown('<div class="bottom-nav-container">', unsafe_allow_html=True)
 nav1, nav2, nav3 = st.columns(3)
