@@ -14,7 +14,7 @@ Nutze eigene, echte Fotos. Für einen ersten brauchbaren Versuch sollten beide K
 1. Öffne [Teachable Machine](https://teachablemachine.withgoogle.com/) und wähle **Get Started → Image Project → Standard image model**.
 2. Benenne die Klassen exakt `Etikett` und `Kleidung` und lade die zugehörigen eigenen Bilder in die richtigen Klassen.
 3. Trainiere das Modell mit **Train Model**. Prüfe danach die Vorschau mit neuen Fotos aus beiden Kategorien. Ergänze bei Verwechslungen passende reale Beispiele und trainiere erneut.
-4. Wähle **Export Model → TensorFlow → Keras** und exportiere das Modell. Die App verwendet TensorFlow 2.16.1 mit `tf-keras` 2.16.0 im Legacy-Keras-Modus, weil dieser das Teachable-Machine-HDF5-Modell zuverlässig laden kann. Diese Kombination ist in `requirements.txt` festgehalten. Der Modelloader nutzt `tensorflow.keras` und setzt `TF_USE_LEGACY_KERAS` vor dem ersten TensorFlow-Import.
+4. Wähle **Export Model → TensorFlow → Keras** und exportiere das Modell. Die App verwendet TensorFlow 2.22.0 mit `tf-keras` 2.22.0 im Legacy-Keras-Modus, weil dieser das Teachable-Machine-HDF5-Modell zuverlässig laden kann und mit dem aktuellen Streamlit-Protobuf-Bereich zusammenpasst. Diese Kombination sowie `numpy<2` sind in `requirements.txt` festgehalten. Der Modelloader nutzt `tensorflow.keras` und setzt `TF_USE_LEGACY_KERAS` vor dem ersten TensorFlow-Import.
 
 ## Export in EcoLens einfügen
 
@@ -27,7 +27,7 @@ Die Labeldatei muss eine Zeile pro Ausgabeklasse enthalten, z. B. `0 Etikett` un
 
 EcoLens prüft beim Laden, ob beide Klassen vorhanden sind und ob die Anzahl der Modellausgaben zur Labeldatei passt. Ohne gültiges Modell wird der Scan gestoppt; Florenz, OCR und Nachhaltigkeitsbewertung werden dann nicht ausgeführt. Freigabe gibt es ausschließlich bei einer Etikett-Wahrscheinlichkeit von mindestens 60 %.
 
-Nach einer Änderung von `requirements.txt` muss Streamlit die App-Umgebung neu aufbauen. Wenn die App in Streamlit Community Cloud läuft, verwende eine von TensorFlow 2.16 unterstützte Python-Version (Python 3.12 oder 3.11) in den App-Einstellungen.
+Nach einer Änderung von `requirements.txt` muss Streamlit die App-Umgebung neu aufbauen. TensorFlow 2.22 stellt Linux-Wheels für Python 3.12 bis 3.14 bereit. Falls die App in Streamlit Community Cloud auf Python 3.15 eingestellt ist, wähle in den App-Einstellungen Python 3.14; die Python-Version lässt sich bei einer bestehenden App nur durch Löschen und erneutes Bereitstellen ändern.
 
 ## Vor dem Einsatz prüfen
 
