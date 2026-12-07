@@ -261,115 +261,34 @@ TM_LABELS_PATH = TM_DIR / "labels.txt"
 ETIKETT_SCHWELLE = 0.60
 
 
-def _lese_kopf_info_aus_h5(pfad: Path, labels: list[str]) -> tuple[int, int]:
-    """Ermittelt Hidden-Units und Klassenanzahl aus den 2D-Matrizen in keras_model.h5."""
-    num_classes = len(labels) if labels else 2
-    hidden_units = 100
+def _lade_tm_modell_direkt(pfad: Path):
+    """Lädt das Modell über Keras/TF mit DepthwiseConv2D-Kompatibilität für groups."""
+    letzter_fehler = None
 
-    try:
-        with h5py.File(str(pfad), "r") as f:
-            mw = f.get("model_weights")
-            if mw is not None:
-                matrices_2d: list[tuple[int, int]] = []
+    for modul_name in ("tensorflow.keras.models", "keras.models"):
+        try:
+            if modul_name == "tensorflow.keras.models":
+                from tensorflow.keras.models import load_model
+                from tensorflow.keras.layers import DepthwiseConv2D as BaseDW
+            else:
+                from keras.models import load_model
+                from keras.layers import DepthwiseConv2D as BaseDW
 
-                def _finde_2d(grp):
-                    for _, item in grp.items():
-                        if isinstance(item, h5py.Dataset) and item.ndim == 2:
-                            matrices_2d.append(tuple(item.shape))
-                        elif isinstance(item, h5py.Group):
-                            _finde_2d(item)
+            class _DepthwiseConv2D(BaseDW):
+                def __init__(self, **kwargs):
+                    kwargs.pop("groups", None)
+                    super().__init__(**kwargs)
 
-                _finde_2d(mw)
-                kopf_mats = [s for s in matrices_2d if s[0] >= 64]
-                if len(kopf_mats) >= 2:
-                    hidden_units = int(kopf_mats[-2][1])
-                    if not labels:
-                        num_classes = int(kopf_mats[-1][1])
-                elif len(kopf_mats) == 1 and not labels:
-                    num_classes = int(kopf_mats[-1][1])
-    except Exception:
-        pass
+            model = load_model(
+                str(pfad),
+                compile=False,
+                custom_objects={"DepthwiseConv2D": _DepthwiseConv2D},
+            )
+            return model, None
+        except Exception as exc:
+            letzter_fehler = f"{modul_name}: {type(exc).__name__}: {exc}"
 
-    return hidden_units, num_classes
-
-
-def _baue_tm_modell(hidden_units: int, num_classes: int):
-    try:
-        import keras
-        from keras import layers
-    except Exception:
-        from tensorflow import keras
-        from tensorflow.keras import layers
-
-    backbone = keras.applications.MobileNetV2(
-        input_shape=(224, 224, 3),
-        include_top=False,
-        weights=None,
-        pooling="avg",
-    )
-    inputs = keras.Input(shape=(224, 224, 3))
-    x = backbone(inputs, training=False)
-    x = layers.Dense(hidden_units, activation="relu")(x)
-    outputs = layers.Dense(num_classes, activation="softmax")(x)
-    return keras.Model(inputs=inputs, outputs=outputs)
-
-
-def _alle_layer_samt_sublayern(model):
-    ergebnis = []
-    for layer in model.layers:
-        if hasattr(layer, "layers") and layer.layers:
-            ergebnis.extend(_alle_layer_samt_sublayern(layer))
-        else:
-            ergebnis.append(layer)
-    return ergebnis
-
-
-def _gewichte_aus_h5_laden(model, pfad: Path) -> tuple[bool, str | None]:
-    """Ordnet alle Gewichts-Datasets aus keras_model.h5 exakt nach Shape und Reihenfolge zu."""
-    try:
-        alle_arrays: list[np.ndarray] = []
-        with h5py.File(str(pfad), "r") as f:
-            mw = f.get("model_weights")
-            if mw is None:
-                return False, "Keine model_weights in keras_model.h5"
-
-            def _sammle(grp):
-                for key in grp.keys():
-                    item = grp[key]
-                    if isinstance(item, h5py.Dataset):
-                        alle_arrays.append(np.array(item))
-                    elif isinstance(item, h5py.Group):
-                        _sammle(item)
-
-            _sammle(mw)
-
-        by_shape: dict[tuple[int, ...], list[np.ndarray]] = {}
-        for arr in alle_arrays:
-            by_shape.setdefault(arr.shape, []).append(arr)
-
-        gesetzte = 0
-        for layer in _alle_layer_samt_sublayern(model):
-            lw_list = layer.weights
-            if not lw_list:
-                continue
-            neue_gewichte = []
-            passt = True
-            for lw in lw_list:
-                shp = tuple(lw.shape)
-                if by_shape.get(shp):
-                    neue_gewichte.append(by_shape[shp].pop(0))
-                else:
-                    passt = False
-                    break
-            if passt and neue_gewichte:
-                layer.set_weights(neue_gewichte)
-                gesetzte += len(neue_gewichte)
-
-        if gesetzte < 50:
-            return False, f"Nur {gesetzte} Gewichte zugeordnet"
-        return True, None
-    except Exception as exc:
-        return False, f"Gewichts-Fehler: {type(exc).__name__}: {exc}"
+    return None, letzter_fehler
 
 
 @st.cache_resource
@@ -385,11 +304,9 @@ def lade_tm_modell():
         if not labels:
             return None, [], "labels.txt ist leer"
 
-        hidden_units, num_classes = _lese_kopf_info_aus_h5(TM_MODEL_PATH, labels)
-        model = _baue_tm_modell(hidden_units, num_classes)
-        ok, err = _gewichte_aus_h5_laden(model, TM_MODEL_PATH)
-        if not ok:
-            return None, [], err or "Gewichte konnten nicht geladen werden"
+        model, err = _lade_tm_modell_direkt(TM_MODEL_PATH)
+        if model is None:
+            return None, [], err or "Modell konnte nicht geladen werden"
 
         return model, labels, None
     except Exception as exc:
@@ -399,9 +316,22 @@ def lade_tm_modell():
 def _finde_etikett_index(saubere_labels: list[str]) -> int:
     for i, lbl in enumerate(saubere_labels):
         low = lbl.lower()
-        if any(w in low for w in ("etikett", "label", "tag", "wasch", "pflege")):
+        if any(w in low for w in ("etiket", "etikett", "label", "tag", "wasch", "pflege")):
             return i
     return 0
+
+
+def _vorhersage_ausfuehren(model, arr: np.ndarray) -> np.ndarray:
+    try:
+        out = model.predict(arr, verbose=0)
+    except Exception:
+        out = model(arr, training=False)
+
+    if hasattr(out, "numpy"):
+        out = out.numpy()
+    if isinstance(out, dict):
+        out = next(iter(out.values()))
+    return np.asarray(out, dtype=np.float32)[0]
 
 
 def pruefe_tm_tuersteher(image: Image.Image) -> dict:
@@ -425,7 +355,7 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
         arr = (np.asarray(img, dtype=np.float32) / 127.5) - 1.0
         arr = np.expand_dims(arr, axis=0)
 
-        preds = model(arr, training=False).numpy()[0]
+        preds = _vorhersage_ausfuehren(model, arr)
         saubere_labels = [
             (raw.split(" ", 1)[1] if " " in raw else raw).strip() for raw in labels
         ]
@@ -497,7 +427,11 @@ def rendern_tuersteher_visualisierung(hat_bild: bool, gate: dict | None = None):
         return
 
     etikett_pct = gate.get("etikett_prob", gate.get("prob", 0.0)) * 100.0
-    top_info = f" · Top: {gate.get('top_label', gate['label'])} ({gate.get('top_prob', 0.0) * 100:.0f}%)" if gate.get("modell_aktiv") else ""
+    top_info = (
+        f" · Top: {gate.get('top_label', gate['label'])} ({gate.get('top_prob', 0.0) * 100:.0f}%)"
+        if gate.get("modell_aktiv")
+        else ""
+    )
 
     if gate["freigegeben"]:
         if gate["modell_aktiv"]:
