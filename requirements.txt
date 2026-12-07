@@ -1,6 +1,6 @@
 streamlit
 pillow
-numpy<2
+numpy>=2.1,<3
 tensorflow==2.22.0
 tf-keras==2.22.0
 pytesseract
