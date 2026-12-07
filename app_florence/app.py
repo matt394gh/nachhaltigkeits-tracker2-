@@ -260,98 +260,40 @@ TM_MODEL_PATH = TM_DIR / "keras_model.h5"
 TM_LABELS_PATH = TM_DIR / "labels.txt"
 
 
-def _anzahl_klassen_aus_h5(pfad: Path, labels: list[str]) -> int:
-    if labels:
-        return len(labels)
+def _lese_kopf_info_aus_h5(pfad: Path, labels: list[str]) -> tuple[int, int]:
+    """Ermittelt Hidden-Units (z. B. 100 oder 128) und Klassenanzahl aus keras_model.h5."""
+    num_classes = len(labels) if labels else 2
+    hidden_units = 100
+
     try:
         with h5py.File(str(pfad), "r") as f:
             mw = f.get("model_weights")
             if mw is not None:
-                for name in reversed(list(mw.keys())):
-                    grp = mw[name]
-                    for sub in grp.values():
-                        if isinstance(sub, h5py.Dataset) and sub.ndim == 2:
-                            return int(sub.shape[1])
-    except Exception:
-        pass
-    return 2
+                matrices_2d = []
 
+                def _finde_2d(grp):
+                    for _, item in grp.items():
+                        if isinstance(item, h5py.Dataset) and item.ndim == 2:
+                            matrices_2d.append(tuple(item.shape))
+                        elif isinstance(item, h5py.Group):
+                            _finde_2d(item)
 
-def _gewichte_in_modell_laden(model, pfad: Path) -> tuple[bool, str | None]:
-    # 1. Direkter Versuch über model.load_weights
-    try:
-        model.load_weights(str(pfad), skip_mismatch=True)
-        return True, None
-    except TypeError:
-        try:
-            model.load_weights(str(pfad))
-            return True, None
-        except Exception:
-            pass
+                _finde_2d(mw)
+                # Letzte 2D-Matrix nach 1280 Features ist der Dense-Kopf
+                kopf_mats = [s for s in matrices_2d if s[0] >= 64]
+                if len(kopf_mats) >= 2:
+                    hidden_units = int(kopf_mats[-2][1])
+                    if not labels:
+                        num_classes = int(kopf_mats[-1][1])
+                elif len(kopf_mats) == 1 and not labels:
+                    num_classes = int(kopf_mats[-1][1])
     except Exception:
         pass
 
-    # 2. Fallback über h5py: passende Gewichte nach Layer-Name & Shape zuordnen
-    try:
-        gewichts_map: dict[str, list[np.ndarray]] = {}
-        with h5py.File(str(pfad), "r") as f:
-            mw = f.get("model_weights")
-            if mw is None:
-                return False, "Keine model_weights in keras_model.h5 gefunden"
-
-            def _sammle(grp):
-                for key, item in grp.items():
-                    if isinstance(item, h5py.Group):
-                        weights_list = []
-                        # Keras 2 speichert Gewichte oft in Untergruppen oder direkt als Datasets
-                        if "weight_names" in item.attrs:
-                            for w_name in item.attrs["weight_names"]:
-                                w_str = (
-                                    w_name.decode("utf-8")
-                                    if isinstance(w_name, bytes)
-                                    else str(w_name)
-                                )
-                                parts = w_str.split("/")
-                                cur = item
-                                for p in parts:
-                                    if p in cur:
-                                        cur = cur[p]
-                                if isinstance(cur, h5py.Dataset):
-                                    weights_list.append(np.array(cur))
-                        if weights_list:
-                            gewichts_map[key] = weights_list
-                        _sammle(item)
-
-            _sammle(mw)
-
-        treffer_zaehler = 0
-        for layer in model.layers:
-            if not layer.weights:
-                continue
-            kandidaten = [gewichts_map.get(layer.name)]
-            # Teachable Machine benennt Dense-Layer manchmal mit Suffix
-            for k, w_list in gewichts_map.items():
-                if k.startswith(layer.name) and w_list not in kandidaten:
-                    kandidaten.append(w_list)
-
-            for w_list in kandidaten:
-                if not w_list or len(w_list) != len(layer.weights):
-                    continue
-                if all(
-                    w.shape == tuple(lw.shape) for w, lw in zip(w_list, layer.weights)
-                ):
-                    layer.set_weights(w_list)
-                    treffer_zaehler += 1
-                    break
-
-        if treffer_zaehler == 0:
-            return False, "Keine passenden Layer-Gewichte in keras_model.h5 gefunden"
-        return True, None
-    except Exception as exc:
-        return False, f"h5py-Ladefehler: {type(exc).__name__}: {exc}"
+    return hidden_units, num_classes
 
 
-def _baue_tm_modell(num_classes: int):
+def _baue_tm_modell(hidden_units: int, num_classes: int):
     try:
         import keras
         from keras import layers
@@ -367,9 +309,65 @@ def _baue_tm_modell(num_classes: int):
     )
     inputs = keras.Input(shape=(224, 224, 3))
     x = backbone(inputs, training=False)
-    x = layers.Dense(128, activation="relu")(x)
+    x = layers.Dense(hidden_units, activation="relu")(x)
     outputs = layers.Dense(num_classes, activation="softmax")(x)
     return keras.Model(inputs=inputs, outputs=outputs)
+
+
+def _gewichte_in_modell_laden(model, pfad: Path) -> tuple[bool, str | None]:
+    # 1. Versuch: komplette Gewichte direkt laden
+    try:
+        model.load_weights(str(pfad))
+        return True, None
+    except Exception:
+        pass
+
+    # 2. Versuch: h5py-Datasets nach Shape & Reihenfolge zuordnen
+    try:
+        alle_arrays: list[np.ndarray] = []
+        with h5py.File(str(pfad), "r") as f:
+            mw = f.get("model_weights")
+            if mw is None:
+                return False, "Keine model_weights in keras_model.h5"
+
+            def _sammle_datasets(grp):
+                for key in grp.keys():
+                    item = grp[key]
+                    if isinstance(item, h5py.Dataset):
+                        alle_arrays.append(np.array(item))
+                    elif isinstance(item, h5py.Group):
+                        _sammle_datasets(item)
+
+            _sammle_datasets(mw)
+
+        # Gewichte nach Shape gruppieren
+        by_shape: dict[tuple[int, ...], list[np.ndarray]] = {}
+        for arr in alle_arrays:
+            by_shape.setdefault(arr.shape, []).append(arr)
+
+        gesetzte_gewichte = 0
+        for layer in model.layers:
+            layer_weights = layer.weights
+            if not layer_weights:
+                continue
+            neue_gewichte = []
+            passt_komplett = True
+            for lw in layer_weights:
+                shp = tuple(lw.shape)
+                if by_shape.get(shp):
+                    neue_gewichte.append(by_shape[shp].pop(0))
+                else:
+                    passt_komplett = False
+                    break
+            if passt_komplett and neue_gewichte:
+                layer.set_weights(neue_gewichte)
+                gesetzte_gewichte += len(neue_gewichte)
+
+        if gesetzte_gewichte < 20:
+            return False, f"Nur {gesetzte_gewichte} Gewichte zugeordnet"
+        return True, None
+    except Exception as exc:
+        return False, f"Gewichts-Ladefehler: {type(exc).__name__}: {exc}"
 
 
 @st.cache_resource
@@ -385,8 +383,8 @@ def lade_tm_modell():
         if not labels:
             return None, [], "labels.txt ist leer"
 
-        num_classes = _anzahl_klassen_aus_h5(TM_MODEL_PATH, labels)
-        model = _baue_tm_modell(num_classes)
+        hidden_units, num_classes = _lese_kopf_info_aus_h5(TM_MODEL_PATH, labels)
+        model = _baue_tm_modell(hidden_units, num_classes)
         ok, err = _gewichte_in_modell_laden(model, TM_MODEL_PATH)
         if not ok:
             return None, [], err or "Gewichte konnten nicht geladen werden"
@@ -405,6 +403,7 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
             "freigegeben": True,
             "label": "Waschetikett (Fallback)",
             "prob": 0.0,
+            "scores": {},
             "fehler": err or "Unbekannter Fehler",
         }
 
@@ -416,22 +415,36 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
         arr = np.expand_dims(arr, axis=0)
 
         preds = model(arr, training=False).numpy()[0]
+        scores = {}
+        for i, raw in enumerate(labels):
+            sauber = raw.split(" ", 1)[1] if " " in raw else raw
+            scores[sauber] = float(preds[i]) if i < len(preds) else 0.0
+
         idx = int(np.argmax(preds))
         prob = float(preds[idx])
         raw_label = labels[idx] if idx < len(labels) else str(idx)
         sauberes_label = raw_label.split(" ", 1)[1] if " " in raw_label else raw_label
 
         label_low = sauberes_label.lower()
-        ist_kleidung = (
-            any(w in label_low for w in ("kleidung", "klamotte", "stoff", "clothes"))
-            and prob >= 0.60
-        )
+        # Kleidung / Nicht-Etikett erkennen; wenn explizit "etikett" erkannt wird, freigeben
+        ist_etikett = "etikett" in label_low or "label" in label_low or "tag" in label_low
+        ist_kleidung = (not ist_etikett) and (
+            any(
+                w in label_low
+                for w in (
+                    "kleidung", "klamotte", "stoff", "clothes", "shirt",
+                    "hose", "pulli", "jacke", "kein", "ander", "nicht",
+                )
+            )
+            or len(labels) == 2
+        ) and prob >= 0.55
 
         return {
             "modell_aktiv": True,
             "freigegeben": not ist_kleidung,
             "label": sauberes_label,
             "prob": prob,
+            "scores": scores,
             "fehler": None,
         }
     except Exception as exc:
@@ -440,6 +453,7 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
             "freigegeben": True,
             "label": "Waschetikett (Fallback)",
             "prob": 0.0,
+            "scores": {},
             "fehler": f"Vorhersage-Fehler: {type(exc).__name__}: {exc}",
         }
 
@@ -528,6 +542,10 @@ def rendern_tuersteher_visualisierung(hat_bild: bool, gate: dict | None = None):
         """,
         unsafe_allow_html=True,
     )
+
+    if gate.get("scores"):
+        teile = [f"{k}: {v * 100:.0f}%" for k, v in gate["scores"].items()]
+        st.caption("TM-Klassen: " + " · ".join(teile))
 
 
 # =========================================================
