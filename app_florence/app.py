@@ -1,5 +1,6 @@
 from pathlib import Path
 import re
+import h5py
 import numpy as np
 from PIL import Image, ImageEnhance, ImageOps
 import streamlit as st
@@ -259,33 +260,116 @@ TM_MODEL_PATH = TM_DIR / "keras_model.h5"
 TM_LABELS_PATH = TM_DIR / "labels.txt"
 
 
-def _lade_keras_modell(pfad: Path):
-    letzter_fehler = None
+def _anzahl_klassen_aus_h5(pfad: Path, labels: list[str]) -> int:
+    if labels:
+        return len(labels)
+    try:
+        with h5py.File(str(pfad), "r") as f:
+            mw = f.get("model_weights")
+            if mw is not None:
+                for name in reversed(list(mw.keys())):
+                    grp = mw[name]
+                    for sub in grp.values():
+                        if isinstance(sub, h5py.Dataset) and sub.ndim == 2:
+                            return int(sub.shape[1])
+    except Exception:
+        pass
+    return 2
 
-    for modul_pfad in ("keras.models", "tensorflow.keras.models"):
+
+def _gewichte_in_modell_laden(model, pfad: Path) -> tuple[bool, str | None]:
+    # 1. Direkter Versuch über model.load_weights
+    try:
+        model.load_weights(str(pfad), skip_mismatch=True)
+        return True, None
+    except TypeError:
         try:
-            if modul_pfad == "keras.models":
-                from keras.models import load_model
-                from keras.layers import DepthwiseConv2D as BaseDepthwiseConv2D
-            else:
-                from tensorflow.keras.models import load_model
-                from tensorflow.keras.layers import DepthwiseConv2D as BaseDepthwiseConv2D
+            model.load_weights(str(pfad))
+            return True, None
+        except Exception:
+            pass
+    except Exception:
+        pass
 
-            class _DepthwiseConv2D(BaseDepthwiseConv2D):
-                def __init__(self, **kwargs):
-                    kwargs.pop("groups", None)
-                    super().__init__(**kwargs)
+    # 2. Fallback über h5py: passende Gewichte nach Layer-Name & Shape zuordnen
+    try:
+        gewichts_map: dict[str, list[np.ndarray]] = {}
+        with h5py.File(str(pfad), "r") as f:
+            mw = f.get("model_weights")
+            if mw is None:
+                return False, "Keine model_weights in keras_model.h5 gefunden"
 
-            model = load_model(
-                str(pfad),
-                compile=False,
-                custom_objects={"DepthwiseConv2D": _DepthwiseConv2D},
-            )
-            return model, None
-        except Exception as exc:
-            letzter_fehler = f"{modul_pfad}: {type(exc).__name__}: {exc}"
+            def _sammle(grp):
+                for key, item in grp.items():
+                    if isinstance(item, h5py.Group):
+                        weights_list = []
+                        # Keras 2 speichert Gewichte oft in Untergruppen oder direkt als Datasets
+                        if "weight_names" in item.attrs:
+                            for w_name in item.attrs["weight_names"]:
+                                w_str = (
+                                    w_name.decode("utf-8")
+                                    if isinstance(w_name, bytes)
+                                    else str(w_name)
+                                )
+                                parts = w_str.split("/")
+                                cur = item
+                                for p in parts:
+                                    if p in cur:
+                                        cur = cur[p]
+                                if isinstance(cur, h5py.Dataset):
+                                    weights_list.append(np.array(cur))
+                        if weights_list:
+                            gewichts_map[key] = weights_list
+                        _sammle(item)
 
-    return None, letzter_fehler
+            _sammle(mw)
+
+        treffer_zaehler = 0
+        for layer in model.layers:
+            if not layer.weights:
+                continue
+            kandidaten = [gewichts_map.get(layer.name)]
+            # Teachable Machine benennt Dense-Layer manchmal mit Suffix
+            for k, w_list in gewichts_map.items():
+                if k.startswith(layer.name) and w_list not in kandidaten:
+                    kandidaten.append(w_list)
+
+            for w_list in kandidaten:
+                if not w_list or len(w_list) != len(layer.weights):
+                    continue
+                if all(
+                    w.shape == tuple(lw.shape) for w, lw in zip(w_list, layer.weights)
+                ):
+                    layer.set_weights(w_list)
+                    treffer_zaehler += 1
+                    break
+
+        if treffer_zaehler == 0:
+            return False, "Keine passenden Layer-Gewichte in keras_model.h5 gefunden"
+        return True, None
+    except Exception as exc:
+        return False, f"h5py-Ladefehler: {type(exc).__name__}: {exc}"
+
+
+def _baue_tm_modell(num_classes: int):
+    try:
+        import keras
+        from keras import layers
+    except Exception:
+        from tensorflow import keras
+        from tensorflow.keras import layers
+
+    backbone = keras.applications.MobileNetV2(
+        input_shape=(224, 224, 3),
+        include_top=False,
+        weights=None,
+        pooling="avg",
+    )
+    inputs = keras.Input(shape=(224, 224, 3))
+    x = backbone(inputs, training=False)
+    x = layers.Dense(128, activation="relu")(x)
+    outputs = layers.Dense(num_classes, activation="softmax")(x)
+    return keras.Model(inputs=inputs, outputs=outputs)
 
 
 @st.cache_resource
@@ -295,18 +379,21 @@ def lade_tm_modell():
     if not TM_LABELS_PATH.exists():
         return None, [], f"Fehlt: {TM_LABELS_PATH.relative_to(BASE_DIR.parent)}"
 
-    model, err = _lade_keras_modell(TM_MODEL_PATH)
-    if model is None:
-        return None, [], err or "Modell konnte nicht geladen werden"
-
     try:
         with open(TM_LABELS_PATH, "r", encoding="utf-8") as f:
             labels = [line.strip() for line in f if line.strip()]
         if not labels:
             return None, [], "labels.txt ist leer"
+
+        num_classes = _anzahl_klassen_aus_h5(TM_MODEL_PATH, labels)
+        model = _baue_tm_modell(num_classes)
+        ok, err = _gewichte_in_modell_laden(model, TM_MODEL_PATH)
+        if not ok:
+            return None, [], err or "Gewichte konnten nicht geladen werden"
+
         return model, labels, None
     except Exception as exc:
-        return None, [], f"labels.txt Fehler: {type(exc).__name__}: {exc}"
+        return None, [], f"{type(exc).__name__}: {exc}"
 
 
 def pruefe_tm_tuersteher(image: Image.Image) -> dict:
@@ -328,7 +415,7 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
         arr = (np.asarray(img, dtype=np.float32) / 127.5) - 1.0
         arr = np.expand_dims(arr, axis=0)
 
-        preds = model.predict(arr, verbose=0)[0]
+        preds = model(arr, training=False).numpy()[0]
         idx = int(np.argmax(preds))
         prob = float(preds[idx])
         raw_label = labels[idx] if idx < len(labels) else str(idx)
