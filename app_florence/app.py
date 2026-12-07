@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 import re
 import h5py
@@ -260,114 +261,47 @@ TM_MODEL_PATH = TM_DIR / "keras_model.h5"
 TM_LABELS_PATH = TM_DIR / "labels.txt"
 
 
-def _lese_kopf_info_aus_h5(pfad: Path, labels: list[str]) -> tuple[int, int]:
-    """Ermittelt Hidden-Units (z. B. 100 oder 128) und Klassenanzahl aus keras_model.h5."""
-    num_classes = len(labels) if labels else 2
-    hidden_units = 100
+def _bereinige_config_obj(obj):
+    if isinstance(obj, dict):
+        obj.pop("groups", None)
+        # Keras-2-BatchNorm-Momentum ggf. normalisieren
+        for k, v in list(obj.items()):
+            obj[k] = _bereinige_config_obj(v)
+        return obj
+    if isinstance(obj, list):
+        return [_bereinige_config_obj(x) for x in obj]
+    return obj
 
+
+def _lade_tm_aus_h5_config(pfad: Path):
+    """Liest model_config aus keras_model.h5, entfernt 'groups' und lädt die Gewichte."""
     try:
         with h5py.File(str(pfad), "r") as f:
-            mw = f.get("model_weights")
-            if mw is not None:
-                matrices_2d = []
-
-                def _finde_2d(grp):
-                    for _, item in grp.items():
-                        if isinstance(item, h5py.Dataset) and item.ndim == 2:
-                            matrices_2d.append(tuple(item.shape))
-                        elif isinstance(item, h5py.Group):
-                            _finde_2d(item)
-
-                _finde_2d(mw)
-                # Letzte 2D-Matrix nach 1280 Features ist der Dense-Kopf
-                kopf_mats = [s for s in matrices_2d if s[0] >= 64]
-                if len(kopf_mats) >= 2:
-                    hidden_units = int(kopf_mats[-2][1])
-                    if not labels:
-                        num_classes = int(kopf_mats[-1][1])
-                elif len(kopf_mats) == 1 and not labels:
-                    num_classes = int(kopf_mats[-1][1])
-    except Exception:
-        pass
-
-    return hidden_units, num_classes
-
-
-def _baue_tm_modell(hidden_units: int, num_classes: int):
-    try:
-        import keras
-        from keras import layers
-    except Exception:
-        from tensorflow import keras
-        from tensorflow.keras import layers
-
-    backbone = keras.applications.MobileNetV2(
-        input_shape=(224, 224, 3),
-        include_top=False,
-        weights=None,
-        pooling="avg",
-    )
-    inputs = keras.Input(shape=(224, 224, 3))
-    x = backbone(inputs, training=False)
-    x = layers.Dense(hidden_units, activation="relu")(x)
-    outputs = layers.Dense(num_classes, activation="softmax")(x)
-    return keras.Model(inputs=inputs, outputs=outputs)
-
-
-def _gewichte_in_modell_laden(model, pfad: Path) -> tuple[bool, str | None]:
-    # 1. Versuch: komplette Gewichte direkt laden
-    try:
-        model.load_weights(str(pfad))
-        return True, None
-    except Exception:
-        pass
-
-    # 2. Versuch: h5py-Datasets nach Shape & Reihenfolge zuordnen
-    try:
-        alle_arrays: list[np.ndarray] = []
-        with h5py.File(str(pfad), "r") as f:
-            mw = f.get("model_weights")
-            if mw is None:
-                return False, "Keine model_weights in keras_model.h5"
-
-            def _sammle_datasets(grp):
-                for key in grp.keys():
-                    item = grp[key]
-                    if isinstance(item, h5py.Dataset):
-                        alle_arrays.append(np.array(item))
-                    elif isinstance(item, h5py.Group):
-                        _sammle_datasets(item)
-
-            _sammle_datasets(mw)
-
-        # Gewichte nach Shape gruppieren
-        by_shape: dict[tuple[int, ...], list[np.ndarray]] = {}
-        for arr in alle_arrays:
-            by_shape.setdefault(arr.shape, []).append(arr)
-
-        gesetzte_gewichte = 0
-        for layer in model.layers:
-            layer_weights = layer.weights
-            if not layer_weights:
-                continue
-            neue_gewichte = []
-            passt_komplett = True
-            for lw in layer_weights:
-                shp = tuple(lw.shape)
-                if by_shape.get(shp):
-                    neue_gewichte.append(by_shape[shp].pop(0))
-                else:
-                    passt_komplett = False
-                    break
-            if passt_komplett and neue_gewichte:
-                layer.set_weights(neue_gewichte)
-                gesetzte_gewichte += len(neue_gewichte)
-
-        if gesetzte_gewichte < 20:
-            return False, f"Nur {gesetzte_gewichte} Gewichte zugeordnet"
-        return True, None
+            raw_cfg = f.attrs.get("model_config")
+            if raw_cfg is None:
+                return None, "Keine model_config in keras_model.h5"
+            if isinstance(raw_cfg, bytes):
+                raw_cfg = raw_cfg.decode("utf-8")
+            cfg_dict = _bereinige_config_obj(json.loads(raw_cfg))
+            clean_json = json.dumps(cfg_dict)
     except Exception as exc:
-        return False, f"Gewichts-Ladefehler: {type(exc).__name__}: {exc}"
+        return None, f"Config-Fehler: {type(exc).__name__}: {exc}"
+
+    letzter_fehler = None
+    for modul_pfad in ("keras.models", "tensorflow.keras.models"):
+        try:
+            if modul_pfad == "keras.models":
+                from keras.models import model_from_json
+            else:
+                from tensorflow.keras.models import model_from_json
+
+            model = model_from_json(clean_json)
+            model.load_weights(str(pfad))
+            return model, None
+        except Exception as exc:
+            letzter_fehler = f"{modul_pfad}: {type(exc).__name__}: {exc}"
+
+    return None, letzter_fehler or "Konnte Modell nicht aus Config bauen"
 
 
 @st.cache_resource
@@ -383,11 +317,9 @@ def lade_tm_modell():
         if not labels:
             return None, [], "labels.txt ist leer"
 
-        hidden_units, num_classes = _lese_kopf_info_aus_h5(TM_MODEL_PATH, labels)
-        model = _baue_tm_modell(hidden_units, num_classes)
-        ok, err = _gewichte_in_modell_laden(model, TM_MODEL_PATH)
-        if not ok:
-            return None, [], err or "Gewichte konnten nicht geladen werden"
+        model, err = _lade_tm_aus_h5_config(TM_MODEL_PATH)
+        if model is None:
+            return None, [], err or "Modell konnte nicht geladen werden"
 
         return model, labels, None
     except Exception as exc:
@@ -414,7 +346,7 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
         arr = (np.asarray(img, dtype=np.float32) / 127.5) - 1.0
         arr = np.expand_dims(arr, axis=0)
 
-        preds = model(arr, training=False).numpy()[0]
+        preds = model.predict(arr, verbose=0)[0]
         scores = {}
         for i, raw in enumerate(labels):
             sauber = raw.split(" ", 1)[1] if " " in raw else raw
@@ -426,18 +358,10 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
         sauberes_label = raw_label.split(" ", 1)[1] if " " in raw_label else raw_label
 
         label_low = sauberes_label.lower()
-        # Kleidung / Nicht-Etikett erkennen; wenn explizit "etikett" erkannt wird, freigeben
-        ist_etikett = "etikett" in label_low or "label" in label_low or "tag" in label_low
-        ist_kleidung = (not ist_etikett) and (
-            any(
-                w in label_low
-                for w in (
-                    "kleidung", "klamotte", "stoff", "clothes", "shirt",
-                    "hose", "pulli", "jacke", "kein", "ander", "nicht",
-                )
-            )
-            or len(labels) == 2
-        ) and prob >= 0.55
+        ist_etikett = any(
+            w in label_low for w in ("etikett", "label", "tag", "wasch", "pflege")
+        )
+        ist_kleidung = (not ist_etikett) and prob >= 0.55
 
         return {
             "modell_aktiv": True,
