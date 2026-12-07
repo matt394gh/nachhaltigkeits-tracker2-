@@ -1,8 +1,21 @@
 from pathlib import Path
+import os
 import re
 import numpy as np
 from PIL import Image, ImageEnhance, ImageOps
+
+# Teachable Machine exports a legacy Keras HDF5 model. Select the compatible
+# TensorFlow Keras implementation before Streamlit or any model code imports TF.
+os.environ["TF_USE_LEGACY_KERAS"] = "1"
+
 import streamlit as st
+from gate_logic import (
+    ETIKETT_SCHWELLE,
+    bewerte_wahrscheinlichkeiten,
+    etikett_index_finden,
+    florenz_nur_nach_freigabe,
+    modell_fehler_gate,
+)
 
 # --- SEITEN-KONFIGURATION ---
 st.set_page_config(
@@ -176,12 +189,11 @@ header {visibility: hidden;}
 
 
 # =========================================================
-# TÜRSTEHER MIT KERAS (≥ 60% ETIKETT LÄSST DURCH)
+# TÜRSTEHER MIT GOOGLE TEACHABLE MACHINE (≥ 60% ETIKETT LÄSST DURCH)
 # =========================================================
 BASE_DIR = Path(__file__).resolve().parent
 TM_MODEL_PATH = BASE_DIR / "tm_model" / "keras_model.h5"
 TM_LABELS_PATH = BASE_DIR / "tm_model" / "labels.txt"
-ETIKETT_SCHWELLE = 0.60
 
 
 @st.cache_resource
@@ -192,11 +204,18 @@ def lade_keras_tuersteher():
     try:
         with open(TM_LABELS_PATH, "r", encoding="utf-8") as f:
             labels = [line.strip() for line in f if line.strip()]
-        if not labels:
-            return None, [], "labels.txt ist leer"
+        clean_labels = [(raw.split(" ", 1)[1] if " " in raw else raw).strip() for raw in labels]
+        label_idx = etikett_index_finden(clean_labels)
+        normalized = [label.lower() for label in clean_labels]
+        if (
+            len(labels) != 2
+            or label_idx is None
+            or not any(label in ("kleidung", "clothing") for label in normalized)
+        ):
+            return None, [], "labels.txt muss genau die Klassen Etikett und Kleidung enthalten"
 
-        from keras.models import load_model
-        from keras.layers import DepthwiseConv2D as BaseDepthwiseConv2D
+        from tensorflow.keras.models import load_model
+        from tensorflow.keras.layers import DepthwiseConv2D as BaseDepthwiseConv2D
 
         class _DepthwiseConv2D(BaseDepthwiseConv2D):
             def __init__(self, **kwargs):
@@ -208,30 +227,19 @@ def lade_keras_tuersteher():
             compile=False,
             custom_objects={"DepthwiseConv2D": _DepthwiseConv2D},
         )
+        output_shape = model.output_shape
+        output_count = output_shape[-1] if isinstance(output_shape, (tuple, list)) else None
+        if output_count != len(labels):
+            return None, [], f"Modellausgabe ({output_count}) passt nicht zu {len(labels)} Klassen in labels.txt"
         return model, labels, None
     except Exception as exc:
         return None, [], f"{type(exc).__name__}: {exc}"
 
 
-def _etikett_index_finden(saubere_labels: list[str]) -> int:
-    for i, lbl in enumerate(saubere_labels):
-        low = lbl.lower()
-        if any(w in low for w in ("etiket", "etikett", "label", "tag", "wasch", "pflege")):
-            return i
-    return 0
-
-
 def pruefe_tuersteher_keras(image: Image.Image) -> dict:
     model, labels, err = lade_keras_tuersteher()
     if model is None or not labels:
-        return {
-            "status": "warn",
-            "freigegeben": True,
-            "etikett_prob": 0.0,
-            "top_label": "Modell nicht geladen",
-            "top_prob": 0.0,
-            "info": f"Keras-Hinweis: {err}",
-        }
+        return modell_fehler_gate(err or "Modell oder Klassen fehlen")
 
     try:
         img = ImageOps.exif_transpose(image.convert("RGB")).resize(
@@ -243,14 +251,16 @@ def pruefe_tuersteher_keras(image: Image.Image) -> dict:
         saubere_labels = [
             (raw.split(" ", 1)[1] if " " in raw else raw).strip() for raw in labels
         ]
-        etikett_idx = _etikett_index_finden(saubere_labels)
-        etikett_prob = float(preds[etikett_idx]) if etikett_idx < len(preds) else 0.0
+        if len(preds) != len(saubere_labels):
+            raise ValueError("Klassenlabels passen nicht zur Modellvorhersage")
+        etikett_prob, freigegeben = bewerte_wahrscheinlichkeiten(saubere_labels, preds)
+        if not np.isfinite(etikett_prob):
+            raise ValueError("Ungültige Etikett-Wahrscheinlichkeit")
 
         top_idx = int(np.argmax(preds))
         top_prob = float(preds[top_idx])
         top_label = saubere_labels[top_idx] if top_idx < len(saubere_labels) else str(top_idx)
 
-        freigegeben = etikett_prob >= ETIKETT_SCHWELLE
         return {
             "status": "ok" if freigegeben else "stop",
             "freigegeben": freigegeben,
@@ -260,14 +270,9 @@ def pruefe_tuersteher_keras(image: Image.Image) -> dict:
             "info": f"Etikett: {etikett_prob * 100:.0f}% · Top: {top_label} ({top_prob * 100:.0f}%)",
         }
     except Exception as exc:
-        return {
-            "status": "warn",
-            "freigegeben": True,
-            "etikett_prob": 0.0,
-            "top_label": "Fehler",
-            "top_prob": 0.0,
-            "info": f"Keras-Vorhersage fehlgeschlagen: {type(exc).__name__}: {exc}",
-        }
+        return modell_fehler_gate(
+            f"{type(exc).__name__}: {exc}; Analyse wurde gestoppt"
+        )
 
 
 def rendern_tuersteher(gate: dict):
@@ -279,10 +284,10 @@ def rendern_tuersteher(gate: dict):
 
     if gate["status"] == "ok":
         titel = f"🛡️ Türsteher: Freigegeben ({gate['etikett_prob'] * 100:.0f}% Etikett)"
-    elif gate["status"] == "stop":
+    elif gate["status"] == "stop" and gate.get("top_label") != "Modell nicht verfügbar":
         titel = f"🛑 Türsteher: Gestoppt ({gate['etikett_prob'] * 100:.0f}% Etikett < 60%)"
     else:
-        titel = "⚠️ Türsteher: Keras-Hinweis (Florenz läuft trotzdem)"
+        titel = "🛑 Türsteher: Prüfung nicht möglich – Analyse gestoppt"
 
     st.markdown(
         f"""
@@ -564,7 +569,7 @@ if tab == "scan":
         """
     <div class="scan-card">
         <div class="scan-icon-circle">🛡️</div>
-        <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Etikett-Check mit Keras-Türsteher</h3>
+        <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Etikett-Check mit Teachable-Machine-Türsteher</h3>
         <p style="margin:0; color:#5c7a6c; font-size:0.85rem;">
             Ab ≥ 60 % Etikett-Wahrscheinlichkeit lässt der Türsteher zu Florenz durch.
         </p>
@@ -589,12 +594,13 @@ if tab == "scan":
         if not gate["freigegeben"]:
             st.session_state.show_read_text = False
             st.session_state.show_evaluation = False
-            st.error("🛑 Bitte ein Foto vom Waschetikett hochladen (Etikett unter 60 %).")
+            st.error("Kein ausreichend wahrscheinliches Waschetikett erkannt. Bitte fotografiere ein Waschetikett.")
         else:
+            st.success("Etikett erkannt – Florenz darf mit der Analyse beginnen.")
             file_key = f"{uploaded_file.name}_{uploaded_file.size}"
             if st.session_state.last_uploaded_name != file_key:
                 with st.spinner("🌿 Florenz liest das Etikett..."):
-                    erkannt = florenz_text_lesen(image)
+                    erkannt = florenz_nur_nach_freigabe(gate, florenz_text_lesen, image)
                 st.session_state.last_ocr_text = erkannt
                 st.session_state.last_uploaded_name = file_key
                 st.session_state.show_read_text = False
