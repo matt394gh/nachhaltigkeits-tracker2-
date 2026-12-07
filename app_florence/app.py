@@ -258,6 +258,7 @@ BASE_DIR = Path(__file__).resolve().parent
 TM_DIR = BASE_DIR / "tm_model"
 TM_MODEL_PATH = TM_DIR / "keras_model.h5"
 TM_LABELS_PATH = TM_DIR / "labels.txt"
+ETIKETT_SCHWELLE = 0.60
 
 
 def _lese_kopf_info_aus_h5(pfad: Path, labels: list[str]) -> tuple[int, int]:
@@ -395,8 +396,16 @@ def lade_tm_modell():
         return None, [], f"{type(exc).__name__}: {exc}"
 
 
+def _finde_etikett_index(saubere_labels: list[str]) -> int:
+    for i, lbl in enumerate(saubere_labels):
+        low = lbl.lower()
+        if any(w in low for w in ("etikett", "label", "tag", "wasch", "pflege")):
+            return i
+    return 0
+
+
 def pruefe_tm_tuersteher(image: Image.Image) -> dict:
-    """Prüft zuerst per Teachable Machine, ob ein Waschetikett vorliegt."""
+    """Prüft zuerst per Teachable Machine: Freigabe nur, wenn Etikett >= 60%."""
     model, labels, err = lade_tm_modell()
     if model is None or not labels:
         return {
@@ -404,6 +413,7 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
             "freigegeben": True,
             "label": "Waschetikett (Fallback)",
             "prob": 0.0,
+            "etikett_prob": 0.0,
             "scores": {},
             "fehler": err or "Unbekannter Fehler",
         }
@@ -416,27 +426,30 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
         arr = np.expand_dims(arr, axis=0)
 
         preds = model(arr, training=False).numpy()[0]
-        scores = {}
-        for i, raw in enumerate(labels):
-            sauber = raw.split(" ", 1)[1] if " " in raw else raw
-            scores[sauber] = float(preds[i]) if i < len(preds) else 0.0
+        saubere_labels = [
+            (raw.split(" ", 1)[1] if " " in raw else raw).strip() for raw in labels
+        ]
+        scores = {
+            saubere_labels[i]: (float(preds[i]) if i < len(preds) else 0.0)
+            for i in range(len(saubere_labels))
+        }
 
-        idx = int(np.argmax(preds))
-        prob = float(preds[idx])
-        raw_label = labels[idx] if idx < len(labels) else str(idx)
-        sauberes_label = raw_label.split(" ", 1)[1] if " " in raw_label else raw_label
+        etikett_idx = _finde_etikett_index(saubere_labels)
+        etikett_prob = float(preds[etikett_idx]) if etikett_idx < len(preds) else 0.0
+        freigegeben = etikett_prob >= ETIKETT_SCHWELLE
 
-        label_low = sauberes_label.lower()
-        ist_etikett = any(
-            w in label_low for w in ("etikett", "label", "tag", "wasch", "pflege")
-        )
-        ist_kleidung = (not ist_etikett) and prob >= 0.55
+        top_idx = int(np.argmax(preds))
+        top_prob = float(preds[top_idx])
+        top_label = saubere_labels[top_idx] if top_idx < len(saubere_labels) else str(top_idx)
 
         return {
             "modell_aktiv": True,
-            "freigegeben": not ist_kleidung,
-            "label": sauberes_label,
-            "prob": prob,
+            "freigegeben": freigegeben,
+            "label": saubere_labels[etikett_idx] if etikett_idx < len(saubere_labels) else top_label,
+            "top_label": top_label,
+            "prob": etikett_prob,
+            "top_prob": top_prob,
+            "etikett_prob": etikett_prob,
             "scores": scores,
             "fehler": None,
         }
@@ -446,6 +459,7 @@ def pruefe_tm_tuersteher(image: Image.Image) -> dict:
             "freigegeben": True,
             "label": "Waschetikett (Fallback)",
             "prob": 0.0,
+            "etikett_prob": 0.0,
             "scores": {},
             "fehler": f"Vorhersage-Fehler: {type(exc).__name__}: {exc}",
         }
@@ -464,11 +478,11 @@ def rendern_tuersteher_visualisierung(hat_bild: bool, gate: dict | None = None):
                 <div class="stage-box stage-wait">
                     <div class="stage-left">
                         <span class="stage-title">🛡️ 1. TM-Türsteher</span>
-                        <span class="stage-sub">Prüft zuerst: Waschetikett oder Kleidung?</span>
+                        <span class="stage-sub">Lässt durch ab ≥ 60% Etikett-Wahrscheinlichkeit</span>
                     </div>
                     <span class="stage-pill">BEREIT</span>
                 </div>
-                <div class="connector-arrow connector-neutral">↓ Übergabe erst nach Freigabe</div>
+                <div class="connector-arrow connector-neutral">↓ Übergabe erst ab ≥ 60% Etikett</div>
                 <div class="stage-box stage-wait">
                     <div class="stage-left">
                         <span class="stage-title">🌿 2. Vortrainierte Analyse (Florenz)</span>
@@ -482,31 +496,34 @@ def rendern_tuersteher_visualisierung(hat_bild: bool, gate: dict | None = None):
         )
         return
 
+    etikett_pct = gate.get("etikett_prob", gate.get("prob", 0.0)) * 100.0
+    top_info = f" · Top: {gate.get('top_label', gate['label'])} ({gate.get('top_prob', 0.0) * 100:.0f}%)" if gate.get("modell_aktiv") else ""
+
     if gate["freigegeben"]:
         if gate["modell_aktiv"]:
             s1_cls = "stage-pass"
-            s1_pill = f"{gate['prob'] * 100:.0f}% OK"
-            s1_sub = f"Erkannt: {gate['label']} – Zugang freigegeben"
+            s1_pill = f"{etikett_pct:.0f}% ETIKETT"
+            s1_sub = f"Etikett ≥ 60% ({etikett_pct:.0f}%){top_info} – Zugang freigegeben"
         else:
             s1_cls = "stage-wait"
             s1_pill = "FALLBACK"
             s1_sub = f"Fallback aktiv ({gate.get('fehler', 'Modell nicht aktiv')})"
 
         arrow_cls = "connector-open"
-        arrow_txt = "↓ Freigegeben · Weiterleitung an Florenz"
+        arrow_txt = "↓ Freigegeben (≥ 60% Etikett) · Weiterleitung an Florenz"
         s2_cls = "stage-pass"
         s2_pill = "AKTIV"
         s2_sub = "Vortrainierte Etiketten-Auswertung läuft"
         header_status = "Zugang gewährt"
     else:
         s1_cls = "stage-stop"
-        s1_pill = f"{gate['prob'] * 100:.0f}% STOPP"
-        s1_sub = f"Erkannt: {gate['label']} – Kein Waschetikett"
+        s1_pill = f"{etikett_pct:.0f}% STOPP"
+        s1_sub = f"Etikett unter 60% ({etikett_pct:.0f}%){top_info}"
         arrow_cls = "connector-closed"
-        arrow_txt = "✕ Gestoppt · Keine Übergabe an Florenz"
+        arrow_txt = "✕ Gestoppt (< 60% Etikett) · Keine Übergabe an Florenz"
         s2_cls = "stage-stop"
         s2_pill = "BLOCKIERT"
-        s2_sub = "Bitte zuerst ein Waschetikett fotografieren"
+        s2_sub = "Benötigt mindestens 60% Etikett-Erkennung"
         header_status = "Türsteher hat gestoppt"
 
     st.markdown(
@@ -781,7 +798,7 @@ if tab == "scan":
         <div class="scan-icon-circle">🛡️</div>
         <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Etikett-Check mit TM-Türsteher</h3>
         <p style="margin:0; color:#5c7a6c; font-size:0.85rem;">
-            Zuerst prüft das Teachable-Machine-Modell dein Bild. Nur wenn ein Waschetikett erkannt wird, öffnet sich die Florenz-Analyse.
+            Zuerst prüft das Teachable-Machine-Modell dein Bild. Ab ≥ 60% Etikett-Wahrscheinlichkeit öffnet sich die Florenz-Analyse.
         </p>
     </div>
     """,
@@ -807,7 +824,7 @@ if tab == "scan":
             st.session_state.show_read_text = False
             st.session_state.show_evaluation = False
             st.error(
-                "🛑 **Türsteher-Stopp:** Das Bild zeigt Kleidung/Stoff statt eines Waschetiketts. Bitte lade ein Foto vom Etikett hoch, damit Florenz freigeschaltet wird."
+                "🛑 **Türsteher-Stopp:** Etikett-Wahrscheinlichkeit liegt unter 60%. Bitte lade ein klares Foto vom Waschetikett hoch."
             )
         else:
             file_key = f"{uploaded_file.name}_{uploaded_file.size}"
@@ -896,7 +913,7 @@ elif tab == "info":
         """
     <div class="result-card">
         <p style="color:#23382d; font-size:0.92rem; line-height:1.5;">
-            <strong>EcoLens (TM-Gate → Florenz)</strong> arbeitet in zwei Schritten: Zuerst prüft Teachable Machine als Türsteher, ob ein Waschetikett fotografiert wurde. Erst nach Freigabe übernimmt Florenz mit Material-OCR, Score (0–100) und Blätter-Bewertung (1–5).
+            <strong>EcoLens (TM-Gate → Florenz)</strong> arbeitet in zwei Schritten: Zuerst prüft Teachable Machine als Türsteher, ob ein Waschetikett fotografiert wurde (ab ≥ 60%). Erst nach Freigabe übernimmt Florenz mit Material-OCR, Score (0–100) und Blätter-Bewertung (1–5).
         </p>
     </div>
     """,
