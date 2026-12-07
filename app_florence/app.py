@@ -6,7 +6,7 @@ import streamlit as st
 
 # --- SEITEN-KONFIGURATION ---
 st.set_page_config(
-    page_title="EcoLens - Florenz",
+    page_title="EcoLens - Türsteher & Florenz",
     page_icon="🌿",
     layout="centered",
     initial_sidebar_state="collapsed",
@@ -95,6 +95,23 @@ header {visibility: hidden;}
     font-size: 26px;
 }
 
+.gate-box {
+    background: #ffffff;
+    border-radius: 18px;
+    padding: 14px 16px;
+    border: 1px solid #dce8e1;
+    margin: 10px 0 12px 0;
+}
+.gate-ok {
+    border-left: 5px solid #2e7d32;
+}
+.gate-stop {
+    border-left: 5px solid #c62828;
+}
+.gate-warn {
+    border-left: 5px solid #ef6c00;
+}
+
 .result-card {
     background: #ffffff;
     border-radius: 22px;
@@ -159,28 +176,29 @@ header {visibility: hidden;}
 
 
 # =========================================================
-# OPTIONALER TM-CHECK (NUR WENN PROBLEMLOS LADBAR)
+# TÜRSTEHER MIT KERAS (≥ 60% ETIKETT LÄSST DURCH)
 # =========================================================
 BASE_DIR = Path(__file__).resolve().parent
 TM_MODEL_PATH = BASE_DIR / "tm_model" / "keras_model.h5"
 TM_LABELS_PATH = BASE_DIR / "tm_model" / "labels.txt"
+ETIKETT_SCHWELLE = 0.60
 
 
 @st.cache_resource
-def lade_tm_sicher():
-    """Lädt das TM-Modell nur, wenn es direkt sauber funktioniert; sonst None."""
+def lade_keras_tuersteher():
     if not TM_MODEL_PATH.exists() or not TM_LABELS_PATH.exists():
-        return None, []
+        return None, [], "keras_model.h5 oder labels.txt fehlt in tm_model/"
+
     try:
         with open(TM_LABELS_PATH, "r", encoding="utf-8") as f:
             labels = [line.strip() for line in f if line.strip()]
         if not labels:
-            return None, []
+            return None, [], "labels.txt ist leer"
 
-        from tensorflow.keras.models import load_model
-        from tensorflow.keras.layers import DepthwiseConv2D as BaseDW
+        from keras.models import load_model
+        from keras.layers import DepthwiseConv2D as BaseDepthwiseConv2D
 
-        class _DepthwiseConv2D(BaseDW):
+        class _DepthwiseConv2D(BaseDepthwiseConv2D):
             def __init__(self, **kwargs):
                 kwargs.pop("groups", None)
                 super().__init__(**kwargs)
@@ -190,31 +208,91 @@ def lade_tm_sicher():
             compile=False,
             custom_objects={"DepthwiseConv2D": _DepthwiseConv2D},
         )
-        # Test-Vorhersage auf Dummy-Tensor, um Graph-Fehler früh abzufangen
-        dummy = np.zeros((1, 224, 224, 3), dtype=np.float32)
-        _ = model(dummy, training=False)
-        return model, labels
-    except Exception:
-        return None, []
+        return model, labels, None
+    except Exception as exc:
+        return None, [], f"{type(exc).__name__}: {exc}"
 
 
-def tm_hinweis_holen(image: Image.Image) -> str | None:
-    model, labels = lade_tm_sicher()
+def _etikett_index_finden(saubere_labels: list[str]) -> int:
+    for i, lbl in enumerate(saubere_labels):
+        low = lbl.lower()
+        if any(w in low for w in ("etiket", "etikett", "label", "tag", "wasch", "pflege")):
+            return i
+    return 0
+
+
+def pruefe_tuersteher_keras(image: Image.Image) -> dict:
+    model, labels, err = lade_keras_tuersteher()
     if model is None or not labels:
-        return None
+        return {
+            "status": "warn",
+            "freigegeben": True,
+            "etikett_prob": 0.0,
+            "top_label": "Modell nicht geladen",
+            "top_prob": 0.0,
+            "info": f"Keras-Hinweis: {err}",
+        }
+
     try:
         img = ImageOps.exif_transpose(image.convert("RGB")).resize(
             (224, 224), Image.Resampling.BILINEAR
         )
         arr = np.expand_dims((np.asarray(img, dtype=np.float32) / 127.5) - 1.0, axis=0)
-        preds = np.asarray(model(arr, training=False), dtype=np.float32)[0]
-        idx = int(np.argmax(preds))
-        prob = float(preds[idx]) * 100.0
-        raw = labels[idx] if idx < len(labels) else str(idx)
-        sauber = raw.split(" ", 1)[1] if " " in raw else raw
-        return f"TM-Hinweis: {sauber} ({prob:.0f}%)"
-    except Exception:
-        return None
+        preds = np.asarray(model.predict(arr, verbose=0), dtype=np.float32)[0]
+
+        saubere_labels = [
+            (raw.split(" ", 1)[1] if " " in raw else raw).strip() for raw in labels
+        ]
+        etikett_idx = _etikett_index_finden(saubere_labels)
+        etikett_prob = float(preds[etikett_idx]) if etikett_idx < len(preds) else 0.0
+
+        top_idx = int(np.argmax(preds))
+        top_prob = float(preds[top_idx])
+        top_label = saubere_labels[top_idx] if top_idx < len(saubere_labels) else str(top_idx)
+
+        freigegeben = etikett_prob >= ETIKETT_SCHWELLE
+        return {
+            "status": "ok" if freigegeben else "stop",
+            "freigegeben": freigegeben,
+            "etikett_prob": etikett_prob,
+            "top_label": top_label,
+            "top_prob": top_prob,
+            "info": f"Etikett: {etikett_prob * 100:.0f}% · Top: {top_label} ({top_prob * 100:.0f}%)",
+        }
+    except Exception as exc:
+        return {
+            "status": "warn",
+            "freigegeben": True,
+            "etikett_prob": 0.0,
+            "top_label": "Fehler",
+            "top_prob": 0.0,
+            "info": f"Keras-Vorhersage fehlgeschlagen: {type(exc).__name__}: {exc}",
+        }
+
+
+def rendern_tuersteher(gate: dict):
+    css_cls = {
+        "ok": "gate-ok",
+        "stop": "gate-stop",
+        "warn": "gate-warn",
+    }.get(gate["status"], "gate-ok")
+
+    if gate["status"] == "ok":
+        titel = f"🛡️ Türsteher: Freigegeben ({gate['etikett_prob'] * 100:.0f}% Etikett)"
+    elif gate["status"] == "stop":
+        titel = f"🛑 Türsteher: Gestoppt ({gate['etikett_prob'] * 100:.0f}% Etikett < 60%)"
+    else:
+        titel = "⚠️ Türsteher: Keras-Hinweis (Florenz läuft trotzdem)"
+
+    st.markdown(
+        f"""
+        <div class="gate-box {css_cls}">
+            <div style="font-weight:700; color:#1b3026; font-size:0.92rem;">{titel}</div>
+            <div style="color:#5c7a6c; font-size:0.78rem; margin-top:3px;">{gate['info']}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
 
 
 # =========================================================
@@ -238,7 +316,6 @@ STOFF_GRUPPEN = {
 ALLE_STOFFE = tuple(w for gruppe in STOFF_GRUPPEN.values() for w in gruppe)
 STOFF_REGEX = "|".join(ALLE_STOFFE)
 
-# Häufige OCR-Verleser auf Waschetiketten korrigieren
 OCR_KORREKTUREN = [
     (r"\bC0TT0N\b", "COTTON"),
     (r"\bCOTT0N\b", "COTTON"),
@@ -249,7 +326,6 @@ OCR_KORREKTUREN = [
     (r"\bTENCELL\b", "TENCEL"),
 ]
 
-# Pflegehinweise herausfiltern, damit Materialangaben klarer bleiben
 PFLEGE_MUSTER = [
     r"\bMACHINE\s+WASH\b",
     r"\bHAND\s+WASH\b",
@@ -298,7 +374,6 @@ def bereinige_text(raw_text: str) -> str:
     for muster, ersatz in OCR_KORREKTUREN:
         t = re.sub(muster, ersatz, t)
 
-    # Wenn OCR ein '%' als '8', '9', 'O' oder 'Q' vor einem Stoffnamen gelesen hat, korrigieren
     t = re.sub(rf"\b(\d{{1,3}})\s*(?:%|8|9|O|Q)?\s*({STOFF_REGEX})\b", r"\1% \2", t)
 
     for muster in PFLEGE_MUSTER:
@@ -309,7 +384,6 @@ def bereinige_text(raw_text: str) -> str:
 
 
 def _bild_varianten_erstellen(image: Image.Image) -> list[Image.Image]:
-    """Erstellt mehrere saubere Bildvarianten, damit Etiketten-Text gut lesbar wird."""
     base = ImageOps.exif_transpose(image.convert("RGB"))
     w, h = base.size
     max_seite = max(w, h)
@@ -327,7 +401,6 @@ def _bild_varianten_erstellen(image: Image.Image) -> list[Image.Image]:
 
 
 def _text_qualitaets_score(text: str) -> int:
-    """Bewertet, wie hilfreich ein gelesener Text für ein Waschetikett ist."""
     if not text:
         return 0
     punkte = len(re.findall(r"\d{1,3}\s*%", text)) * 25
@@ -337,7 +410,6 @@ def _text_qualitaets_score(text: str) -> int:
 
 
 def florenz_text_lesen(image: Image.Image) -> str:
-    """Florenz liest den Text des Etiketts über mehrere Bildvarianten und wählt das beste Ergebnis."""
     varianten = _bild_varianten_erstellen(image)
     kandidaten: list[str] = []
 
@@ -385,7 +457,7 @@ def florenz_auswerten(raw_text: str) -> dict:
             "score": 40,
             "kategorie": "Keine Angabe",
             "farbe": "#607d8b",
-            "begruendung": "Florenz konnte noch keinen Text erkennen. Öffne ‚Gelesenen Text anzeigen‘, um den Etikett-Text zu prüfen oder einzugeben.",
+            "begruendung": "Kein Materialtext erkannt. Öffne ‚Gelesenen Text anzeigen‘, um den Etikett-Text zu prüfen oder einzugeben.",
         }
 
     treffer = re.findall(r"(\d{1,3})\s*%\s*([A-ZÄÖÜŁŚŹŻĆŃ]+)", t_norm)
@@ -476,7 +548,7 @@ st.markdown(
     """
 <div class="app-header">
     <p class="app-title">🌿 EcoLens</p>
-    <span class="app-badge">FLORENZ OCR</span>
+    <span class="app-badge">KERAS + FLORENZ</span>
 </div>
 """,
     unsafe_allow_html=True,
@@ -491,10 +563,10 @@ if tab == "scan":
     st.markdown(
         """
     <div class="scan-card">
-        <div class="scan-icon-circle">🌿</div>
-        <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Etikett mit Florenz lesen</h3>
+        <div class="scan-icon-circle">🛡️</div>
+        <h3 style="margin:0 0 6px 0; color:#1b3026; font-size:1.15rem;">Etikett-Check mit Keras-Türsteher</h3>
         <p style="margin:0; color:#5c7a6c; font-size:0.85rem;">
-            Lade ein Foto vom Waschetikett hoch. Florenz liest die Materialangaben und berechnet den Eco-Score.
+            Ab ≥ 60 % Etikett-Wahrscheinlichkeit lässt der Türsteher zu Florenz durch.
         </p>
     </div>
     """,
@@ -511,58 +583,62 @@ if tab == "scan":
         image = Image.open(uploaded_file)
         st.image(image, width="stretch")
 
-        hinweis = tm_hinweis_holen(image)
-        if hinweis:
-            st.caption(hinweis)
+        gate = pruefe_tuersteher_keras(image)
+        rendern_tuersteher(gate)
 
-        file_key = f"{uploaded_file.name}_{uploaded_file.size}"
-        if st.session_state.last_uploaded_name != file_key:
-            with st.spinner("🌿 Florenz liest das Etikett..."):
-                erkannt = florenz_text_lesen(image)
-            st.session_state.last_ocr_text = erkannt
-            st.session_state.last_uploaded_name = file_key
+        if not gate["freigegeben"]:
             st.session_state.show_read_text = False
             st.session_state.show_evaluation = False
-
-        sofort_ergebnis = florenz_auswerten(st.session_state.last_ocr_text)
-        rendern_ergebnis(sofort_ergebnis)
-
-        st.markdown("<div style='margin-top: 12px;'></div>", unsafe_allow_html=True)
-        if st.button("📄 Gelesenen Text anzeigen", width="stretch"):
-            st.session_state.show_read_text = not st.session_state.show_read_text
-
-        text_eingabe = st.session_state.last_ocr_text
-
-        if st.session_state.show_read_text:
-            st.markdown(
-                "<p style='font-size:0.85rem; color:#1b3026; font-weight:700; margin-top:10px;'>Gelesener Etikett-Text (bei Bedarf korrigierbar):</p>",
-                unsafe_allow_html=True,
-            )
-            text_eingabe = st.text_input(
-                "Etikett-Text",
-                value=st.session_state.last_ocr_text,
-                placeholder="z. B. 80% COTTON 20% POLYESTER",
-                label_visibility="collapsed",
-            )
-            if text_eingabe != st.session_state.last_ocr_text:
-                st.session_state.last_ocr_text = text_eingabe
+            st.error("🛑 Bitte ein Foto vom Waschetikett hochladen (Etikett unter 60 %).")
+        else:
+            file_key = f"{uploaded_file.name}_{uploaded_file.size}"
+            if st.session_state.last_uploaded_name != file_key:
+                with st.spinner("🌿 Florenz liest das Etikett..."):
+                    erkannt = florenz_text_lesen(image)
+                st.session_state.last_ocr_text = erkannt
+                st.session_state.last_uploaded_name = file_key
+                st.session_state.show_read_text = False
                 st.session_state.show_evaluation = False
 
-            if st.button("🔍 Auswertung anzeigen", width="stretch"):
-                st.session_state.show_evaluation = True
+            sofort_ergebnis = florenz_auswerten(st.session_state.last_ocr_text)
+            rendern_ergebnis(sofort_ergebnis)
 
-                if text_eingabe.strip() and enthaelt_stoffbegriff(text_eingabe):
-                    ergebnis_verlauf = florenz_auswerten(text_eingabe)
-                    eintrag = {**ergebnis_verlauf, "text": bereinige_text(text_eingabe)}
-                    if (
-                        not st.session_state.scan_history
-                        or st.session_state.scan_history[0].get("text") != eintrag["text"]
-                    ):
-                        st.session_state.scan_history.insert(0, eintrag)
+            st.markdown("<div style='margin-top: 12px;'></div>", unsafe_allow_html=True)
+            if st.button("📄 Gelesenen Text anzeigen", width="stretch"):
+                st.session_state.show_read_text = not st.session_state.show_read_text
 
-            if st.session_state.show_evaluation:
-                ergebnis = florenz_auswerten(text_eingabe)
-                st.info(f"💡 **Florenz-Auswertung:** {ergebnis['begruendung']}")
+            text_eingabe = st.session_state.last_ocr_text
+
+            if st.session_state.show_read_text:
+                st.markdown(
+                    "<p style='font-size:0.85rem; color:#1b3026; font-weight:700; margin-top:10px;'>Gelesener Etikett-Text (bei Bedarf korrigierbar):</p>",
+                    unsafe_allow_html=True,
+                )
+                text_eingabe = st.text_input(
+                    "Etikett-Text",
+                    value=st.session_state.last_ocr_text,
+                    placeholder="z. B. 80% COTTON 20% POLYESTER",
+                    label_visibility="collapsed",
+                )
+                if text_eingabe != st.session_state.last_ocr_text:
+                    st.session_state.last_ocr_text = text_eingabe
+                    st.session_state.show_evaluation = False
+
+                if st.button("🔍 Auswertung anzeigen", width="stretch"):
+                    st.session_state.show_evaluation = True
+
+                    if text_eingabe.strip() and enthaelt_stoffbegriff(text_eingabe):
+                        ergebnis_verlauf = florenz_auswerten(text_eingabe)
+                        eintrag = {**ergebnis_verlauf, "text": bereinige_text(text_eingabe)}
+                        if (
+                            not st.session_state.scan_history
+                            or st.session_state.scan_history[0].get("text") != eintrag["text"]
+                        ):
+                            st.session_state.scan_history.insert(0, eintrag)
+
+                if st.session_state.show_evaluation:
+                    ergebnis = florenz_auswerten(text_eingabe)
+                    st.info(f"💡 **Florenz-Auswertung:** {ergebnis['begruendung']}")
 
 elif tab == "history":
     st.markdown("<h3 style='color:#1b3026; margin-bottom:12px;'>🕒 Etiketten-Verlauf</h3>", unsafe_allow_html=True)
@@ -599,7 +675,7 @@ elif tab == "info":
         """
     <div class="result-card">
         <p style="color:#23382d; font-size:0.92rem; line-height:1.5;">
-            <strong>EcoLens mit Florenz</strong> liest Text und Materialanteile von Waschetiketten aus, filtert typische Pflegehinweise heraus und bewertet die Nachhaltigkeit mit Score (0–100) und Blättern (1–5).
+            <strong>EcoLens</strong> prüft per Keras-Türsteher (ab ≥ 60 % Etikett) und lässt Florenz die Materialangaben lesen und bewerten.
         </p>
     </div>
     """,
